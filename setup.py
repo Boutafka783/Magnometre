@@ -7039,7 +7039,7 @@ _map_replace(_MS, '        AndroidView(factory', '''        Row(Modifier.horizon
             modifier = Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall)
         AndroidView(factory''')
 
-_map_replace(_MS, 'Text("© OpenStreetMap contributors, OpenSeaMap"', 'Text("© OpenStreetMap contributors, OpenSeaMap, EMODnet Human Activities (CC BY 4.0)"')
+_map_replace(_MS, 'Text("© OpenStreetMap contributors, OpenSeaMap"', 'Text("© OpenStreetMap contributors, OpenSeaMap, Wikidata, Pleiades (CC BY 3.0), EMODnet Human Activities (CC BY 4.0)"')
 
 print(">> MAP: ship traffic and fishing activity layers added.")
 
@@ -7085,7 +7085,76 @@ _map_replace(_MS, '    var target by mutableStateOf<Waypoint?>(null)\n', r'''   
         }
     }
 
+    // المواقع الأثرية من ثلاثة مصادر: OpenStreetMap وWikidata وPleiades (فشل أحدها لا يوقف الباقي)
     private fun fetchPlaces(kind: String, box: String): Pair<String, Int> {
+        if (kind != "arch") return fetchOsmPlaces(kind, box)
+        val (s, w, n, e) = box.trim('(', ')', ';').split(",").map { it.toDouble() }
+        val results = listOf(
+            runCatching { JSONObject(fetchOsmPlaces(kind, box).first).getJSONArray("features") },
+            runCatching { fetchWikidata(s, w, n, e) },
+            runCatching { fetchPleiades(s, w, n, e) })
+        if (results.all { it.isFailure }) throw java.io.IOException("all sources failed")
+        val seen = HashSet<String>()
+        val merged = JSONArray()
+        results.mapNotNull { it.getOrNull() }.forEach { list ->
+            for (i in 0 until list.length()) {
+                val f = list.getJSONObject(i)
+                val c = f.getJSONObject("geometry").getJSONArray("coordinates")
+                // نفس الموقع من مصدرين (ضمن نحو 100 متر) يظهر مرة واحدة
+                if (seen.add("%.3f,%.3f".format(java.util.Locale.US, c.getDouble(0), c.getDouble(1)))) merged.put(f)
+            }
+        }
+        return JSONObject().put("type", "FeatureCollection").put("features", merged).toString() to merged.length()
+    }
+
+    private fun point(lon: Double, lat: Double, title: String) = JSONObject().put("type", "Feature")
+        .put("geometry", JSONObject().put("type", "Point").put("coordinates", JSONArray().put(lon).put(lat)))
+        .put("properties", JSONObject().put("n", title))
+
+    private fun getJson(url: String): JSONObject {
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        try {
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 60_000
+            conn.setRequestProperty("User-Agent", "Gradiometer-Android/1.2")
+            conn.setRequestProperty("Accept", "application/json")
+            if (conn.responseCode != 200) throw java.io.IOException("HTTP ${conn.responseCode}")
+            return JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchWikidata(s: Double, w: Double, n: Double, e: Double): JSONArray {
+        val lang = if (AppLanguage.english) "en,fr,ar" else "ar,en,fr"
+        val query = "SELECT ?item ?itemLabel ?loc WHERE { SERVICE wikibase:box { ?item wdt:P625 ?loc. " +
+            "bd:serviceParam wikibase:cornerSouthWest \"Point($w $s)\"^^geo:wktLiteral. " +
+            "bd:serviceParam wikibase:cornerNorthEast \"Point($e $n)\"^^geo:wktLiteral. } " +
+            "?item wdt:P31/wdt:P279* wd:Q839954. " +
+            "SERVICE wikibase:label { bd:serviceParam wikibase:language \"$lang\". } } LIMIT 500"
+        val rows = getJson("https://query.wikidata.org/sparql?format=json&query=" + java.net.URLEncoder.encode(query, "UTF-8"))
+            .getJSONObject("results").getJSONArray("bindings")
+        val out = JSONArray()
+        for (i in 0 until rows.length()) {
+            val r = rows.getJSONObject(i)
+            val xy = r.getJSONObject("loc").getString("value").substringAfter("(").substringBefore(")").split(" ")
+            out.put(point(xy[0].toDouble(), xy[1].toDouble(), r.getJSONObject("itemLabel").getString("value") + " (Wikidata)"))
+        }
+        return out
+    }
+
+    private fun fetchPleiades(s: Double, w: Double, n: Double, e: Double): JSONArray {
+        val rows = getJson(io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE +
+            "/api/places/pleiades?s=$s&w=$w&n=$n&e=$e").getJSONArray("places")
+        val out = JSONArray()
+        for (i in 0 until rows.length()) {
+            val r = rows.getJSONObject(i)
+            out.put(point(r.getDouble("lon"), r.getDouble("lat"), r.getString("n") + " (Pleiades)"))
+        }
+        return out
+    }
+
+    private fun fetchOsmPlaces(kind: String, box: String): Pair<String, Int> {
         val filters = if (kind == "arch") listOf("[\"historic\"=\"archaeological_site\"]")
             else listOf("[\"man_made\"~\"^(mineshaft|adit|petroleum_well)$\"]", "[\"landuse\"=\"quarry\"]",
                 "[\"historic\"=\"mine\"]", "[\"industrial\"=\"mine\"]")
