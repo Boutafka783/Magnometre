@@ -7930,19 +7930,6 @@ _map_replace(_MS, '            placesStatus = notes.joinToString("  •  ")\n   
 #    مرة واحدة فقط لحظة التشغيل وبحدود الشاشة وقتها (مثلاً وأنت مبتعد: لا شيء يُحمَّل)
 _map_replace(_MS, '    var picked by remember { mutableStateOf<Pair<String, LatLng>?>(null) }\n',
 '''    var picked by remember { mutableStateOf<Pair<String, LatLng>?>(null) }
-    var camIdle by remember { mutableStateOf(0) }
-    LaunchedEffect(map) { map?.addOnCameraIdleListener { camIdle++ } }
-    LaunchedEffect(camIdle, showArch, showMines) {
-        val m = map ?: return@LaunchedEffect
-        if (!showArch && !showMines) return@LaunchedEffect
-        kotlinx.coroutines.delay(1500)
-        if (m.cameraPosition.zoom < 8.0 || mapView.width == 0) return@LaunchedEffect
-        val a = m.projection.fromScreenLocation(android.graphics.PointF(0f, 0f))
-        val b = m.projection.fromScreenLocation(android.graphics.PointF(mapView.width.toFloat(), mapView.height.toFloat()))
-        vm.loadPlaces(listOfNotNull("arch".takeIf { showArch }, "mines".takeIf { showMines }),
-            minOf(a.latitude, b.latitude), minOf(a.longitude, b.longitude),
-            maxOf(a.latitude, b.latitude), maxOf(a.longitude, b.longitude), force = false)
-    }
 ''')
 
 # 4) مربع اللون بجانب كل مفتاح في نافذة طبقات الخريطة
@@ -7970,6 +7957,22 @@ _map_replace(_MS, '                            showArch) { showArch = it; if (it
               '                            androidx.compose.ui.graphics.Color(0xFF8E24AA), showArch) { showArch = it; if (it) searchPlaces(listOf("arch")) }')
 _map_replace(_MS, '                            showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }',
               '                            androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }')
+
+_map_replace(_MS, '    val here = vm.location\n', r'''    var camIdle by remember { mutableStateOf(0) }
+    LaunchedEffect(map) { map?.addOnCameraIdleListener { camIdle++ } }
+    LaunchedEffect(camIdle, showArch, showMines) {
+        val m = map ?: return@LaunchedEffect
+        if (!showArch && !showMines) return@LaunchedEffect
+        kotlinx.coroutines.delay(1500)
+        if (m.cameraPosition.zoom < 8.0 || mapView.width == 0) return@LaunchedEffect
+        val a = m.projection.fromScreenLocation(android.graphics.PointF(0f, 0f))
+        val b = m.projection.fromScreenLocation(android.graphics.PointF(mapView.width.toFloat(), mapView.height.toFloat()))
+        vm.loadPlaces(listOfNotNull("arch".takeIf { showArch }, "mines".takeIf { showMines }),
+            minOf(a.latitude, b.latitude), minOf(a.longitude, b.longitude),
+            maxOf(a.latitude, b.latitude), maxOf(a.longitude, b.longitude), force = false)
+    }
+    val here = vm.location
+''')
 
 print(">> MAP: archaeology loading fixed + colour squares in the layers dialog.")
 
