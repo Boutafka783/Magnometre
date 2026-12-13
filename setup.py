@@ -7977,5 +7977,134 @@ _map_replace(_MS, '    val here = vm.location\n', r'''    var camIdle by remembe
 print(">> MAP: archaeology loading fixed + colour squares in the layers dialog.")
 
 
+
+# ============================================================
+# الخريطة: طبقة صور الأقمار الصناعية (لفحص آثار الجدران وتغيّر لون التربة)
+# ============================================================
+_map_replace(_MS, 'private fun surveyGeoJson(', '''/** مصدر صور الأقمار الصناعية. غيّره هنا إن اشتركت بمصدر مرخّص للاستخدام التجاري (Maxar، Planet، Mapbox…). */
+private const val SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+
+private fun surveyGeoJson(''')
+
+_map_replace(_MS, '    var showFishing by remember { mutableStateOf(false) }\n',
+'''    var showFishing by remember { mutableStateOf(false) }
+    var satLayer by remember { mutableStateOf<RasterLayer?>(null) }
+    var showSat by remember { mutableStateOf(false) }
+''')
+
+_map_replace(_MS, '        fishingLayer?.setProperties(PropertyFactory.visibility(if (showFishing) Property.VISIBLE else Property.NONE))\n    }\n',
+'''        fishingLayer?.setProperties(PropertyFactory.visibility(if (showFishing) Property.VISIBLE else Property.NONE))
+    }
+    LaunchedEffect(satLayer, showSat) {
+        satLayer?.setProperties(PropertyFactory.visibility(if (showSat) Property.VISIBLE else Property.NONE))
+    }
+''')
+
+# تُضاف فوق الخريطة الأساسية وتحت طبقات المعادن والسفن والعلامات البحرية
+_map_replace(_MS, '                    shipsLayer = density("ships", "vesseldensity_allavg")\n',
+'''                    shipsLayer = density("ships", "vesseldensity_allavg")
+                    val satTiles = TileSet("2.2.0", SAT_URL)
+                    satTiles.setMaxZoom(17f)
+                    style.addSource(RasterSource("sat", satTiles, 256))
+                    val sat = RasterLayer("sat", "sat")
+                    sat.setProperties(PropertyFactory.visibility(Property.NONE))
+                    style.addLayerAbove(sat, "osm")
+                    satLayer = sat
+''')
+
+_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines).count { it }',
+              'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat).count { it }')
+
+_map_replace(_MS, 'Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }',
+'''Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }
+                        layer(t("صور أقمار صناعية", "Satellite imagery"),
+                            t("لفحص آثار الجدران وتغيّر لون التربة والمحاصيل، قرّب الخريطة", "To spot wall traces and soil/crop colour changes, zoom in"),
+                            androidx.compose.ui.graphics.Color(0xFF2E7D32), showSat) { showSat = it }''')
+
+_map_replace(_MS, 'EMODnet Human Activities (CC BY 4.0)"', 'EMODnet Human Activities (CC BY 4.0), Esri World Imagery (Esri, Maxar, Earthstar Geographics)"')
+
+print(">> MAP: satellite imagery layer added.")
+
+
+
+# ============================================================
+# الخريطة: طبقة نشاط النباتات NDVI من Sentinel-2 (عبر خادمنا، المفاتيح لا تغادره)
+# ============================================================
+_map_replace(_MS, 'private fun surveyGeoJson(', '''/** رابط جلسة طبقة النباتات على خادمنا (مفاتيح Copernicus موجودة هناك فقط). فارغ إن لم يتوفر معرّف الجهاز. */
+@SuppressLint("HardwareIds")
+private fun ndviSessionUrl(ctx: Context): String {
+    val id = android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+    if (id.isNullOrBlank()) return ""
+    return io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE + "/api/ndvi/session?deviceId=" +
+        java.net.URLEncoder.encode(id, "UTF-8") + "&pkg=" +
+        java.net.URLEncoder.encode(io.mycompany.gradiometer.billing.BillingConfig.PACKAGE_NAME, "UTF-8")
+}
+
+private fun surveyGeoJson(''')
+
+_map_replace(_MS, '    var showSat by remember { mutableStateOf(false) }\n',
+'''    var showSat by remember { mutableStateOf(false) }
+    var ndviLayer by remember { mutableStateOf<RasterLayer?>(null) }
+    var showNdvi by remember { mutableStateOf(false) }
+''')
+
+# تُنشأ الطبقة عند أول تشغيل للمفتاح (بعد تعريف map)، ثم يُبدَّل ظهورها فقط
+_map_replace(_MS, '    val here = vm.location\n', r'''    LaunchedEffect(map, showNdvi) {
+        val m = map ?: return@LaunchedEffect
+        val existing = ndviLayer
+        if (existing != null) {
+            existing.setProperties(PropertyFactory.visibility(if (showNdvi) Property.VISIBLE else Property.NONE))
+            return@LaunchedEffect
+        }
+        if (!showNdvi) return@LaunchedEffect
+        val link = ndviSessionUrl(ctx)
+        val tiles: String? = if (link.isEmpty()) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val c = java.net.URL(link).openConnection() as java.net.HttpURLConnection
+                try {
+                    c.connectTimeout = 15_000
+                    c.readTimeout = 20_000
+                    if (c.responseCode != 200) null
+                    else JSONObject(c.inputStream.bufferedReader().use { it.readText() }).getString("tiles")
+                } finally {
+                    c.disconnect()
+                }
+            }.getOrNull()
+        }
+        if (tiles == null) {
+            showNdvi = false
+            android.widget.Toast.makeText(ctx, t("طبقة النباتات غير متاحة الآن", "Vegetation layer unavailable right now"),
+                android.widget.Toast.LENGTH_LONG).show()
+            return@LaunchedEffect
+        }
+        m.getStyle { style ->
+            val set = TileSet("2.2.0", tiles)
+            set.setMinZoom(10f)
+            set.setMaxZoom(14f)
+            style.addSource(RasterSource("ndvi", set, 256))
+            val layer = RasterLayer("ndvi", "ndvi")
+            layer.setProperties(PropertyFactory.rasterOpacity(0.75f))
+            style.addLayerAbove(layer, "sat")
+            ndviLayer = layer
+        }
+    }
+    val here = vm.location
+''')
+
+_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat).count { it }',
+              'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi).count { it }')
+
+_map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFF2E7D32), showSat) { showSat = it }',
+'''androidx.compose.ui.graphics.Color(0xFF2E7D32), showSat) { showSat = it }
+                        layer(t("نشاط النباتات (NDVI)", "Vegetation (NDVI)"),
+                            t("Sentinel-2، آخر 3 أشهر. خطوط نمو أقوى أو أضعف قد تدل على جدران أو خنادق مدفونة. تظهر عند التكبير 10 فأكثر", "Sentinel-2, last 3 months. Stronger or weaker growth lines may hint at buried walls or ditches. Shows at zoom 10+"),
+                            androidx.compose.ui.graphics.Color(0xFF9E9D24), showNdvi) { showNdvi = it }''')
+
+_map_replace(_MS, 'Esri World Imagery (Esri, Maxar, Earthstar Geographics)"',
+              'Esri World Imagery (Esri, Maxar, Earthstar Geographics), Contains modified Copernicus Sentinel data"')
+
+print(">> MAP: Sentinel-2 vegetation (NDVI) layer added.")
+
+
 if __name__ == "__main__":
     main()
