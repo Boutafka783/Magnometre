@@ -7876,5 +7876,103 @@ import androidx.compose.foundation.verticalScroll
 print(">> MAP: all layers grouped under one button.")
 
 
+
+# ============================================================
+# الخريطة: إصلاح ظهور المواقع الأثرية + مربع لون لكل طبقة
+# ============================================================
+# 1) كل طبقة تُحمَّل مستقلة: قبل ذلك كان البحث يُتجاهل إن كانت طبقة أخرى قيد التحميل،
+#    فإذا شغّلت «مواقع أثرية» و«مناجم وموارد» معاً كانت إحداهما لا تُحمَّل أبداً.
+_map_replace(_MS, '    var placesLoading by mutableStateOf(false); private set\n',
+'''    var placesLoading by mutableStateOf(false); private set
+    private var busy = setOf<String>()
+    private var noteByKind = mapOf<String, String>()
+    private var covered = mapOf<String, List<Double>>()   // آخر مربع حُمِّل لكل طبقة: جنوب، غرب، شمال، شرق
+''')
+
+_map_replace(_MS, '    fun loadPlaces(kinds: List<String>, south: Double, west: Double, north: Double, east: Double) {\n',
+              '    fun loadPlaces(kinds: List<String>, south: Double, west: Double, north: Double, east: Double, force: Boolean = true) {\n')
+
+_map_replace(_MS, '        if (placesLoading || kinds.isEmpty()) return\n        placesLoading = true\n',
+'''        // التحميل التلقائي يتخطى طبقة غُطّيت منطقتها سابقاً؛ زر «ابحث هنا» يعيد التحميل دائماً
+        val todo = kinds.filter { k ->
+            k !in busy && (force || covered[k]?.let { c -> south >= c[0] && west >= c[1] && north <= c[2] && east <= c[3] } != true)
+        }
+        if (todo.isEmpty()) return
+        busy = busy + todo
+        placesLoading = true
+''')
+
+# 2) نبحث في مربع أوسع من الشاشة (نصف الشاشة زيادة من كل جهة) فلا تختفي المواقع القريبة من الحافة
+_map_replace(_MS, '            val box = "($south,$west,$north,$east);"\n',
+'''            val padLat = (north - south) * 0.5
+            val padLon = (east - west) * 0.5
+            val s2 = south - padLat; val w2 = west - padLon; val n2 = north + padLat; val e2 = east + padLon
+            val box = "($s2,$w2,$n2,$e2);"
+''')
+
+_map_replace(_MS, '            val results = kinds.associateWith { kind ->', '            val results = todo.associateWith { kind ->')
+
+_map_replace(_MS, '                    onSuccess = { next = next + (kind to it.first); "$label: ${it.second}" },',
+'''                    onSuccess = {
+                        next = next + (kind to it.first)
+                        covered = covered + (kind to listOf(s2, w2, n2, e2))
+                        "$label: ${it.second}"
+                    },''')
+
+_map_replace(_MS, '            placesStatus = notes.joinToString("  •  ")\n            placesLoading = false\n',
+'''            todo.forEachIndexed { i, kind -> noteByKind = noteByKind + (kind to notes[i]) }
+            placesStatus = noteByKind.values.joinToString("  •  ")
+            busy = busy - todo.toSet()
+            placesLoading = busy.isNotEmpty()
+''')
+
+# 3) تحميل تلقائي عند تحريك الخريطة أو تكبيرها (بعد ثانية ونصف من التوقف)، لأن الطبقة كانت تُحمَّل
+#    مرة واحدة فقط لحظة التشغيل وبحدود الشاشة وقتها (مثلاً وأنت مبتعد: لا شيء يُحمَّل)
+_map_replace(_MS, '    var picked by remember { mutableStateOf<Pair<String, LatLng>?>(null) }\n',
+'''    var picked by remember { mutableStateOf<Pair<String, LatLng>?>(null) }
+    var camIdle by remember { mutableStateOf(0) }
+    LaunchedEffect(map) { map?.addOnCameraIdleListener { camIdle++ } }
+    LaunchedEffect(camIdle, showArch, showMines) {
+        val m = map ?: return@LaunchedEffect
+        if (!showArch && !showMines) return@LaunchedEffect
+        kotlinx.coroutines.delay(1500)
+        if (m.cameraPosition.zoom < 8.0 || mapView.width == 0) return@LaunchedEffect
+        val a = m.projection.fromScreenLocation(android.graphics.PointF(0f, 0f))
+        val b = m.projection.fromScreenLocation(android.graphics.PointF(mapView.width.toFloat(), mapView.height.toFloat()))
+        vm.loadPlaces(listOfNotNull("arch".takeIf { showArch }, "mines".takeIf { showMines }),
+            minOf(a.latitude, b.latitude), minOf(a.longitude, b.longitude),
+            maxOf(a.latitude, b.latitude), maxOf(a.longitude, b.longitude), force = false)
+    }
+''')
+
+# 4) مربع اللون بجانب كل مفتاح في نافذة طبقات الخريطة
+_map_replace(_MS, 'import androidx.compose.foundation.verticalScroll\n',
+              'import androidx.compose.foundation.verticalScroll\nimport androidx.compose.foundation.background\n')
+
+_map_replace(_MS, '            fun layer(title: String, note: String, on: Boolean, change: (Boolean) -> Unit) {\n',
+              '            fun layer(title: String, note: String, color: androidx.compose.ui.graphics.Color, on: Boolean, change: (Boolean) -> Unit) {\n')
+
+_map_replace(_MS, '                    Switch(checked = on, onCheckedChange = change)\n',
+'''                    Box(Modifier.size(18.dp).align(androidx.compose.ui.Alignment.CenterVertically)
+                        .background(color, androidx.compose.foundation.shape.RoundedCornerShape(4.dp)))
+                    Switch(checked = on, onCheckedChange = change)
+''')
+
+# الألوان: أثرية (بنفسجي) ومناجم (برتقالي) هي نفس ألوان نقاطها على الخريطة في الكود.
+# المعادن = مربعات حمراء من خدمة USGS، والسفن/الصيد = ألوان كثافة EMODnet (تقريبية، عدّلها هنا إن أردت).
+_map_replace(_MS, '                            showMinerals) { showMinerals = it }',
+              '                            androidx.compose.ui.graphics.Color(0xFFD32F2F), showMinerals) { showMinerals = it }')
+_map_replace(_MS, '                            showShips) { showShips = it }',
+              '                            androidx.compose.ui.graphics.Color(0xFFFBC02D), showShips) { showShips = it }')
+_map_replace(_MS, '                            showFishing) { showFishing = it }',
+              '                            androidx.compose.ui.graphics.Color(0xFF00ACC1), showFishing) { showFishing = it }')
+_map_replace(_MS, '                            showArch) { showArch = it; if (it) searchPlaces(listOf("arch")) }',
+              '                            androidx.compose.ui.graphics.Color(0xFF8E24AA), showArch) { showArch = it; if (it) searchPlaces(listOf("arch")) }')
+_map_replace(_MS, '                            showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }',
+              '                            androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }')
+
+print(">> MAP: archaeology loading fixed + colour squares in the layers dialog.")
+
+
 if __name__ == "__main__":
     main()
