@@ -7585,6 +7585,231 @@ _map_replace(_MS, 'Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangem
 
 print(">> MAP: 3D globe with terrain added.")
 
+# ============================================================
+# جرّات الصيد: حفظ المسارات كخطوط زرقاء، السير عليها مع تنبيه، واستيراد/تصدير GPX
+# ============================================================
+FILES["app/src/main/java/io/mycompany/gradiometer/map/TrawlTracks.kt"] = r'''package io.mycompany.gradiometer.map
+
+import android.content.Context
+import android.location.Location
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.Uri
+import android.util.Xml
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import io.mycompany.gradiometer.i18n.AppLanguage
+import org.json.JSONArray
+import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
+import java.io.File
+
+data class Haul(val name: String, val points: List<Pair<Double, Double>>)
+
+private fun tr(ar: String, en: String) = if (AppLanguage.english) en else ar
+
+private const val OFF_LINE_METERS = 50f
+
+class TrawlBook(context: Context) {
+    private val file = File(context.filesDir, "hauls.json")
+    var hauls by mutableStateOf(load()); private set
+    var follow by mutableStateOf<Haul?>(null)
+    var offLine by mutableStateOf<Float?>(null); private set
+    private var lastBeep = 0L
+    private val tone by lazy { runCatching { ToneGenerator(AudioManager.STREAM_ALARM, 90) }.getOrNull() }
+
+    fun add(points: List<Pair<Double, Double>>, name: String? = null) {
+        if (points.size < 2) return
+        val date = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        hauls = hauls + Haul(name ?: (tr("جرّة ", "Haul ") + date), points)
+        save()
+    }
+
+    fun remove(h: Haul) {
+        hauls = hauls - h
+        if (follow == h) stopFollowing()
+        save()
+    }
+
+    fun stopFollowing() { follow = null; offLine = null }
+
+    /** بُعد القارب عن الخط المتبع، مع صفارة عند تجاوز الحد. */
+    fun onLocation(l: Location) {
+        val line = follow?.points ?: run { offLine = null; return }
+        val d = distanceToLine(l.latitude, l.longitude, line)
+        offLine = d
+        val now = System.currentTimeMillis()
+        if (d > OFF_LINE_METERS && l.accuracy <= 30f && now - lastBeep > 5000) {
+            lastBeep = now
+            tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 500)
+        }
+    }
+
+    private fun distanceToLine(lat: Double, lon: Double, line: List<Pair<Double, Double>>): Float {
+        val mx = 111_320.0 * Math.cos(Math.toRadians(lat))
+        val my = 110_540.0
+        var best = Double.MAX_VALUE
+        for (i in 1 until line.size) {
+            val ax = (line[i - 1].second - lon) * mx
+            val ay = (line[i - 1].first - lat) * my
+            val dx = (line[i].second - lon) * mx - ax
+            val dy = (line[i].first - lat) * my - ay
+            val len = dx * dx + dy * dy
+            val k = if (len == 0.0) 0.0 else (-(ax * dx + ay * dy) / len).coerceIn(0.0, 1.0)
+            best = minOf(best, Math.hypot(ax + k * dx, ay + k * dy))
+        }
+        return best.toFloat()
+    }
+
+    private fun load(): List<Haul> = runCatching {
+        val a = JSONArray(file.readText())
+        List(a.length()) { i ->
+            val o = a.getJSONObject(i)
+            val p = o.getJSONArray("p")
+            Haul(o.getString("n"), List(p.length()) { p.getJSONArray(it).let { q -> q.getDouble(0) to q.getDouble(1) } })
+        }
+    }.getOrDefault(emptyList())
+
+    private fun save() {
+        val a = JSONArray()
+        hauls.forEach { h ->
+            val p = JSONArray()
+            h.points.forEach { p.put(JSONArray().put(it.first).put(it.second)) }
+            a.put(JSONObject().put("n", h.name).put("p", p))
+        }
+        runCatching { file.writeText(a.toString()) }
+    }
+
+    fun exportGpx(context: Context, uri: Uri): Boolean = runCatching {
+        context.contentResolver.openOutputStream(uri, "wt")!!.bufferedWriter().use { w ->
+            w.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"Gradiometer\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+            hauls.forEach { h ->
+                val name = h.name.replace("&", "&amp;").replace("<", "&lt;")
+                w.write("<trk><name>$name</name><trkseg>\n")
+                h.points.forEach { w.write("<trkpt lat=\"${it.first}\" lon=\"${it.second}\"/>\n") }
+                w.write("</trkseg></trk>\n")
+            }
+            w.write("</gpx>\n")
+        }
+    }.isSuccess
+
+    fun importGpx(context: Context, uri: Uri): Int = runCatching {
+        var count = 0
+        context.contentResolver.openInputStream(uri)!!.use { input ->
+            val x = Xml.newPullParser()
+            x.setInput(input, null)
+            var name: String? = null
+            var points = mutableListOf<Pair<Double, Double>>()
+            var event = x.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG) {
+                    when (x.name) {
+                        "trk", "rte" -> { name = null; points = mutableListOf() }
+                        "name" -> if (name == null) name = x.nextText()
+                        "trkpt", "rtept" -> {
+                            val lat = x.getAttributeValue(null, "lat")?.toDoubleOrNull()
+                            val lon = x.getAttributeValue(null, "lon")?.toDoubleOrNull()
+                            if (lat != null && lon != null) points.add(lat to lon)
+                        }
+                    }
+                } else if (event == XmlPullParser.END_TAG && (x.name == "trk" || x.name == "rte") && points.size > 1) {
+                    add(points.toList(), name)
+                    count++
+                }
+                event = x.next()
+            }
+        }
+        count
+    }.getOrDefault(0)
+}
+
+@Composable
+fun HaulsDialog(book: TrawlBook, onShow: (Haul) -> Unit, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    fun toast(text: String) = Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show()
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gpx+xml")) { uri ->
+        if (uri != null) toast(if (book.exportGpx(ctx, uri)) tr("تم التصدير", "Exported") else tr("فشل التصدير", "Export failed"))
+    }
+    val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) toast(tr("الجرّات المستوردة: ", "Imported hauls: ") + book.importGpx(ctx, uri))
+    }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(tr("الجرّات المحفوظة", "Saved hauls")) },
+        text = {
+            Column(androidx.compose.ui.Modifier.verticalScroll(rememberScrollState())) {
+                Row {
+                    TextButton(onClick = { import.launch(arrayOf("*/*")) }) { Text(tr("استيراد GPX", "Import GPX")) }
+                    TextButton(onClick = { export.launch("hauls.gpx") }, enabled = book.hauls.isNotEmpty()) { Text(tr("تصدير GPX", "Export GPX")) }
+                }
+                if (book.hauls.isEmpty()) Text(tr("لا توجد جرّات بعد. اضغط «بدء الجرّ» عند إلقاء الشباك.", "No hauls yet. Tap Start haul when you shoot the net."))
+                book.hauls.asReversed().forEach { h ->
+                    Text(h.name)
+                    Row {
+                        TextButton(onClick = { book.follow = h; onShow(h); onClose() }) { Text(tr("سِر عليها", "Follow")) }
+                        TextButton(onClick = { book.remove(h) }) { Text(tr("حذف", "Delete")) }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text(tr("إغلاق", "Close")) } }
+    )
+}
+'''
+
+_map_replace(_MS, '    var target by mutableStateOf<Waypoint?>(null)\n', '    var target by mutableStateOf<Waypoint?>(null)\n    val trawl = TrawlBook(app)\n')
+_map_replace(_MS, '            location = l\n', '            location = l\n            if (l.provider == LocationManager.GPS_PROVIDER) trawl.onLocation(l)\n')
+_map_replace(_MS, '        if (recording) saveTrack() else track = emptyList()\n',
+             '        if (recording) { trawl.add(track); track = emptyList(); saveTrack() } else track = emptyList()\n')
+_map_replace(_MS, 'LaunchedEffect(map, here, vm.points, vm.track, vm.target) {', 'LaunchedEffect(map, here, vm.points, vm.track, vm.target, vm.trawl.hauls, vm.trawl.follow) {')
+_map_replace(_MS, '.color(android.graphics.Color.RED).width(4f))\n',
+'''.color(android.graphics.Color.CYAN).width(5f))
+        vm.trawl.hauls.forEach { h ->
+            val followed = h == vm.trawl.follow
+            m.addPolyline(PolylineOptions().addAll(h.points.map { LatLng(it.first, it.second) })
+                .color(if (followed) android.graphics.Color.YELLOW else android.graphics.Color.rgb(30, 110, 255))
+                .width(if (followed) 7f else 3f))
+        }
+''')
+_map_replace(_MS, '            val goal = vm.target\n',
+'''            val off = vm.trawl.offLine
+            if (vm.trawl.follow != null) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(if (off == null) t("اتبع الخط الأصفر", "Follow the yellow line")
+                     else t("البعد عن الخط: ", "Off line: ") + "%.0f m".format(off))
+                TextButton(onClick = { vm.trawl.stopFollowing() }) { Text(t("إنهاء", "Stop following")) }
+            }
+            val goal = vm.target
+''')
+_map_replace(_MS, 't("إيقاف", "Stop") else t("تسجيل مسار", "Record")', 't("رفع الشباك", "End haul") else t("بدء الجرّ", "Start haul")')
+_map_replace(_MS, '            OutlinedButton(onClick = { globeOpen = true }) { Text("3D") }\n',
+'''            OutlinedButton(onClick = { haulsOpen = true }) { Text(t("الجرّات", "Hauls")) }
+            OutlinedButton(onClick = { globeOpen = true }) { Text("3D") }
+''')
+_map_replace(_MS, '    if (globeOpen) GlobeDialog(',
+'''    if (haulsOpen) HaulsDialog(vm.trawl, onShow = { h ->
+        h.points.firstOrNull()?.let { map?.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(it.first, it.second), 13.0)) }
+    }) { haulsOpen = false }
+
+    if (globeOpen) GlobeDialog(''')
+_map_replace(_MS, '    var globeOpen by remember { mutableStateOf(false) }\n',
+             '    var globeOpen by remember { mutableStateOf(false) }\n    var haulsOpen by remember { mutableStateOf(false) }\n')
+
+print(">> MAP: trawl hauls (save, follow, GPX) added.")
+
+
 
 # ============================================================
 # الخريطة: جمع كل الطبقات في زر واحد
