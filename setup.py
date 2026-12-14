@@ -8322,5 +8322,53 @@ _map_replace(_MS, 'Contains modified Copernicus Sentinel data"', 'Contains modif
 print(">> MAP: Roman roads (Itiner-e) layer added.")
 
 
+
+# ============================================================
+# المناجم: خوادم Overpass بديلة (الخادم الواحد كان يرفض أو يتأخر)، ورسالة عدد الطرق الرومانية
+# ============================================================
+_map_replace(_MS, '    private fun fetchOsmPlaces(kind: String, box: String): Pair<String, Int> {\n',
+'''    // عدة خوادم Overpass: إن رفض الأول (429 مشغول) أو تأخر ننتقل للتالي
+    private val overpassEndpoints = listOf(
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter")
+
+    private fun fetchOsmPlaces(kind: String, box: String): Pair<String, Int> {
+        var last: Exception? = null
+        for (endpoint in overpassEndpoints) {
+            try {
+                return fetchOsmFrom(endpoint, kind, box)
+            } catch (e: Exception) {
+                last = e
+            }
+        }
+        throw last ?: java.io.IOException("Overpass unavailable")
+    }
+
+    private fun fetchOsmFrom(endpoint: String, kind: String, box: String): Pair<String, Int> {
+''')
+
+_map_replace(_MS, '''        val conn = java.net.URL("https://overpass-api.de/api/interpreter").openConnection() as java.net.HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 40_000
+''', '''        val conn = java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 30_000
+''')
+
+_map_replace(_MS, '                roadSources[1].setGeoJson(j.getJSONObject("guess").toString())\n',
+'''                roadSources[1].setGeoJson(j.getJSONObject("guess").toString())
+                val roadCount = j.getJSONObject("sure").getJSONArray("features").length() + j.getJSONObject("guess").getJSONArray("features").length()
+                android.widget.Toast.makeText(ctx, t("الطرق الرومانية في هذه المنطقة: $roadCount مقطعاً", "Roman road segments in view: $roadCount"),
+                    android.widget.Toast.LENGTH_SHORT).show()
+''')
+
+print(">> MAP: Overpass fallback mirrors + Roman roads count toast.")
+
+
 if __name__ == "__main__":
     main()
