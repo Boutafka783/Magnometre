@@ -8370,5 +8370,11 @@ _map_replace(_MS, '                roadSources[1].setGeoJson(j.getJSONObject("gu
 print(">> MAP: Overpass fallback mirrors + Roman roads count toast.")
 
 
+
+# رسالة فشل الطرق تذكر رمز الاستجابة لتسهيل التشخيص (404 = الخادم لم يُحدَّث، 502 = فشل تحميل البيانات، -1 = لا اتصال)
+_map_replace(_MS, 't("تعذر تحميل الطرق الرومانية", "Could not load Roman roads")',
+              't("تعذر تحميل الطرق الرومانية (رمز $code)", "Could not load Roman roads (code $code)")')
+print(">> MAP: Roman roads error toast shows the HTTP code.")
+
 if __name__ == "__main__":
     main()
