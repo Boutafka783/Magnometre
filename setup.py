@@ -8314,7 +8314,7 @@ _map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMi
 _map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFFD84315), showBsi) { showBsi = it }',
 '''androidx.compose.ui.graphics.Color(0xFFD84315), showBsi) { showBsi = it }
                         layer(t("الطرق الرومانية", "Roman roads"),
-                            t("Itiner-e: أحمر متصل = موقع مؤكد، برتقالي متقطع = مقدَّر. تظهر عند التكبير 7 فأكثر", "Itiner-e: solid red = certain, dashed orange = estimated. Shows at zoom 7+"),
+                            t("Itiner-e: أحمر متصل = طريق رئيسي، برتقالي متقطع = ثانوي. تظهر عند التكبير 7 فأكثر", "Itiner-e: solid red = main road, dashed orange = secondary road. Shows at zoom 7+"),
                             androidx.compose.ui.graphics.Color(0xFFB71C1C), showRoads) { showRoads = it }''')
 
 _map_replace(_MS, 'Contains modified Copernicus Sentinel data"', 'Contains modified Copernicus Sentinel data, Roman roads: Itiner-e (CC BY 4.0)"')
