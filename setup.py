@@ -7979,143 +7979,96 @@ print(">> MAP: archaeology loading fixed + colour squares in the layers dialog."
 
 
 # ============================================================
-# الخريطة: طبقة صور الأقمار الصناعية (لفحص آثار الجدران وتغيّر لون التربة)
+# الخريطة: سجلّ الطبقات النقطية (Raster). لإضافة طبقة جديدة أضف عنصرًا واحدًا في MAP_RASTER_LAYERS
+# داخل ملف map/MapLayers.kt (مجانية أو مدفوعة، رابط بلاطات مباشر أو عبر خادمنا بجلسة).
 # ============================================================
-_map_replace(_MS, 'private fun surveyGeoJson(', '''/** مصدر صور الأقمار الصناعية. غيّره هنا إن اشتركت بمصدر مرخّص للاستخدام التجاري (Maxar، Planet، Mapbox…). */
-private const val SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+FILES["app/src/main/java/io/mycompany/gradiometer/map/MapLayers.kt"] = r'''package io.mycompany.gradiometer.map
 
-private fun surveyGeoJson(''')
+import android.annotation.SuppressLint
+import android.content.Context
+import androidx.compose.ui.graphics.Color
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.layers.Property
+import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.RasterLayer
+import org.maplibre.android.style.sources.RasterSource
+import org.maplibre.android.style.sources.TileSet
 
-_map_replace(_MS, '    var showFishing by remember { mutableStateOf(false) }\n',
-'''    var showFishing by remember { mutableStateOf(false) }
-    var satLayer by remember { mutableStateOf<RasterLayer?>(null) }
-    var showSat by remember { mutableStateOf(false) }
-''')
+/** مجانية أو مدفوعة. المدفوعة تُقفل في النافذة حتى يعيد paidLayersUnlocked القيمة true. */
+enum class LayerAccess { FREE, PAID }
 
-_map_replace(_MS, '        fishingLayer?.setProperties(PropertyFactory.visibility(if (showFishing) Property.VISIBLE else Property.NONE))\n    }\n',
-'''        fishingLayer?.setProperties(PropertyFactory.visibility(if (showFishing) Property.VISIBLE else Property.NONE))
-    }
-    LaunchedEffect(satLayer, showSat) {
-        satLayer?.setProperties(PropertyFactory.visibility(if (showSat) Property.VISIBLE else Property.NONE))
-    }
-''')
+/**
+ * تعريف طبقة بلاطات نقطية واحدة.
+ *  - tileUrl: رابط بلاطات مباشر فيه {z}/{x}/{y}، أو
+ *  - serverKey: مفتاح خدمة على خادمنا تعيد رابطًا بجلسة من /api/<serverKey>/session (المفاتيح السرية تبقى في الخادم).
+ */
+data class RasterLayerDef(
+    val id: String,
+    val titleAr: String,
+    val titleEn: String,
+    val noteAr: String,
+    val noteEn: String,
+    val color: Color,
+    val access: LayerAccess = LayerAccess.FREE,
+    val tileUrl: String? = null,
+    val serverKey: String? = null,
+    val minZoom: Float = 0f,
+    val maxZoom: Float = 19f,
+    val opacity: Float = 1f,
+    val attribution: String = "",
+    /** تُوضع الطبقة فوق هذه الطبقة في ترتيب الرسم (osm = الخريطة الأساسية). */
+    val aboveId: String = "osm"
+)
 
-# تُضاف فوق الخريطة الأساسية وتحت طبقات المعادن والسفن والعلامات البحرية
-_map_replace(_MS, '                    shipsLayer = density("ships", "vesseldensity_allavg")\n',
-'''                    shipsLayer = density("ships", "vesseldensity_allavg")
-                    val satTiles = TileSet("2.2.0", SAT_URL)
-                    satTiles.setMaxZoom(17f)
-                    style.addSource(RasterSource("sat", satTiles, 256))
-                    val sat = RasterLayer("sat", "sat")
-                    sat.setProperties(PropertyFactory.visibility(Property.NONE))
-                    style.addLayerAbove(sat, "osm")
-                    satLayer = sat
-''')
+/** القائمة هي ترتيب الصفوف في نافذة «طبقات الخريطة». */
+val MAP_RASTER_LAYERS: List<RasterLayerDef> = listOf(
+    RasterLayerDef(
+        id = "sat",
+        titleAr = "صور أقمار صناعية", titleEn = "Satellite imagery",
+        noteAr = "لفحص آثار الجدران وتغيّر لون التربة والمحاصيل، قرّب الخريطة",
+        noteEn = "To spot wall traces and soil/crop colour changes, zoom in",
+        color = Color(0xFF2E7D32),
+        tileUrl = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        maxZoom = 19f,
+        attribution = "Esri World Imagery (Esri, Maxar, Earthstar Geographics)"
+    ),
+    RasterLayerDef(
+        id = "hill",
+        titleAr = "تظليل التضاريس", titleEn = "Hillshade",
+        noteAr = "يكشف التلال والخنادق والأسوار الترابية الخفيفة، قرّب الخريطة",
+        noteEn = "Reveals low mounds, ditches and earth walls; zoom in",
+        color = Color(0xFF757575),
+        tileUrl = "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}",
+        maxZoom = 15f, opacity = 0.6f, aboveId = "sat",
+        attribution = "Esri World Hillshade"
+    ),
+    RasterLayerDef(
+        id = "ndvi",
+        titleAr = "نشاط النباتات (NDVI)", titleEn = "Vegetation (NDVI)",
+        noteAr = "Sentinel-2، آخر 3 أشهر. خطوط نمو أقوى أو أضعف قد تدل على جدران أو خنادق مدفونة. تظهر عند التكبير 10 فأكثر",
+        noteEn = "Sentinel-2, last 3 months. Stronger or weaker growth lines may hint at buried walls or ditches. Shows at zoom 10+",
+        color = Color(0xFF9E9D24),
+        serverKey = "ndvi", minZoom = 10f, maxZoom = 14f, opacity = 0.75f, aboveId = "sat",
+        attribution = "Contains modified Copernicus Sentinel data"
+    ),
+    RasterLayerDef(
+        id = "bsi",
+        titleAr = "التربة العارية (BSI)", titleEn = "Bare soil (BSI)",
+        noteAr = "Sentinel-2، آخر 3 أشهر. تغيّر لون التربة فوق أساسات مدفونة. تظهر عند التكبير 10 فأكثر",
+        noteEn = "Sentinel-2, last 3 months. Soil colour changes over buried foundations. Shows at zoom 10+",
+        color = Color(0xFFD84315),
+        serverKey = "bsi", minZoom = 10f, maxZoom = 14f, opacity = 0.75f, aboveId = "sat",
+        attribution = "Contains modified Copernicus Sentinel data"
+    )
+)
 
-_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines).count { it }',
-              'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat).count { it }')
+/** هل فُتحت الطبقات المدفوعة لهذا المستخدم؟ اربطها بنظام الشراء/الترخيص عند إضافة أول طبقة مدفوعة. */
+@Suppress("UNUSED_PARAMETER")
+fun paidLayersUnlocked(ctx: Context): Boolean = false
 
-_map_replace(_MS, 'Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }',
-'''Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }
-                        layer(t("صور أقمار صناعية", "Satellite imagery"),
-                            t("لفحص آثار الجدران وتغيّر لون التربة والمحاصيل، قرّب الخريطة", "To spot wall traces and soil/crop colour changes, zoom in"),
-                            androidx.compose.ui.graphics.Color(0xFF2E7D32), showSat) { showSat = it }''')
-
-_map_replace(_MS, 'EMODnet Human Activities (CC BY 4.0)"', 'EMODnet Human Activities (CC BY 4.0), Esri World Imagery (Esri, Maxar, Earthstar Geographics)"')
-
-print(">> MAP: satellite imagery layer added.")
-
-
-
-# ============================================================
-# الخريطة: طبقة نشاط النباتات NDVI من Sentinel-2 (عبر خادمنا، المفاتيح لا تغادره)
-# ============================================================
-_map_replace(_MS, 'private fun surveyGeoJson(', '''/** رابط جلسة طبقة النباتات على خادمنا (مفاتيح Copernicus موجودة هناك فقط). فارغ إن لم يتوفر معرّف الجهاز. */
+/** رابط جلسة طبقة تعمل عبر خادمنا. فارغ إن لم يتوفر معرّف الجهاز. */
 @SuppressLint("HardwareIds")
-private fun ndviSessionUrl(ctx: Context): String {
-    val id = android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
-    if (id.isNullOrBlank()) return ""
-    return io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE + "/api/ndvi/session?deviceId=" +
-        java.net.URLEncoder.encode(id, "UTF-8") + "&pkg=" +
-        java.net.URLEncoder.encode(io.mycompany.gradiometer.billing.BillingConfig.PACKAGE_NAME, "UTF-8")
-}
-
-private fun surveyGeoJson(''')
-
-_map_replace(_MS, '    var showSat by remember { mutableStateOf(false) }\n',
-'''    var showSat by remember { mutableStateOf(false) }
-    var ndviLayer by remember { mutableStateOf<RasterLayer?>(null) }
-    var showNdvi by remember { mutableStateOf(false) }
-''')
-
-# تُنشأ الطبقة عند أول تشغيل للمفتاح (بعد تعريف map)، ثم يُبدَّل ظهورها فقط
-_map_replace(_MS, '    val here = vm.location\n', r'''    LaunchedEffect(map, showNdvi) {
-        val m = map ?: return@LaunchedEffect
-        val existing = ndviLayer
-        if (existing != null) {
-            existing.setProperties(PropertyFactory.visibility(if (showNdvi) Property.VISIBLE else Property.NONE))
-            return@LaunchedEffect
-        }
-        if (!showNdvi) return@LaunchedEffect
-        val link = ndviSessionUrl(ctx)
-        val tiles: String? = if (link.isEmpty()) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                val c = java.net.URL(link).openConnection() as java.net.HttpURLConnection
-                try {
-                    c.connectTimeout = 15_000
-                    c.readTimeout = 20_000
-                    if (c.responseCode != 200) null
-                    else JSONObject(c.inputStream.bufferedReader().use { it.readText() }).getString("tiles")
-                } finally {
-                    c.disconnect()
-                }
-            }.getOrNull()
-        }
-        if (tiles == null) {
-            showNdvi = false
-            android.widget.Toast.makeText(ctx, t("طبقة النباتات غير متاحة الآن", "Vegetation layer unavailable right now"),
-                android.widget.Toast.LENGTH_LONG).show()
-            return@LaunchedEffect
-        }
-        m.getStyle { style ->
-            val set = TileSet("2.2.0", tiles)
-            set.setMinZoom(10f)
-            set.setMaxZoom(14f)
-            style.addSource(RasterSource("ndvi", set, 256))
-            val layer = RasterLayer("ndvi", "ndvi")
-            layer.setProperties(PropertyFactory.rasterOpacity(0.75f))
-            style.addLayerAbove(layer, "sat")
-            ndviLayer = layer
-        }
-    }
-    val here = vm.location
-''')
-
-_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat).count { it }',
-              'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi).count { it }')
-
-_map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFF2E7D32), showSat) { showSat = it }',
-'''androidx.compose.ui.graphics.Color(0xFF2E7D32), showSat) { showSat = it }
-                        layer(t("نشاط النباتات (NDVI)", "Vegetation (NDVI)"),
-                            t("Sentinel-2، آخر 3 أشهر. خطوط نمو أقوى أو أضعف قد تدل على جدران أو خنادق مدفونة. تظهر عند التكبير 10 فأكثر", "Sentinel-2, last 3 months. Stronger or weaker growth lines may hint at buried walls or ditches. Shows at zoom 10+"),
-                            androidx.compose.ui.graphics.Color(0xFF9E9D24), showNdvi) { showNdvi = it }''')
-
-_map_replace(_MS, 'Esri World Imagery (Esri, Maxar, Earthstar Geographics)"',
-              'Esri World Imagery (Esri, Maxar, Earthstar Geographics), Contains modified Copernicus Sentinel data"')
-
-print(">> MAP: Sentinel-2 vegetation (NDVI) layer added.")
-
-
-
-# ============================================================
-# الخريطة: تظليل التضاريس + التربة العارية (BSI)
-# ============================================================
-_map_replace(_MS, '/** رابط جلسة طبقة النباتات', '''/** تظليل التضاريس (Esri). يُظهر التلال والخنادق والأسوار الترابية. غيّره هنا إن لزم مصدر مرخّص آخر. */
-private const val HILL_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}"
-
-/** رابط جلسة طبقة Sentinel-2 على خادمنا (key = ndvi أو bsi). فارغ إن لم يتوفر معرّف الجهاز. */
-@SuppressLint("HardwareIds")
-private fun s2SessionUrl(ctx: Context, key: String): String {
+fun serverSessionUrl(ctx: Context, key: String): String {
     val id = android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
     if (id.isNullOrBlank()) return ""
     return io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE + "/api/" + key + "/session?deviceId=" +
@@ -8123,102 +8076,8 @@ private fun s2SessionUrl(ctx: Context, key: String): String {
         java.net.URLEncoder.encode(io.mycompany.gradiometer.billing.BillingConfig.PACKAGE_NAME, "UTF-8")
 }
 
-/** رابط جلسة طبقة النباتات''')
-
-_map_replace(_MS, '    var showNdvi by remember { mutableStateOf(false) }\n',
-'''    var showNdvi by remember { mutableStateOf(false) }
-    var hillLayer by remember { mutableStateOf<RasterLayer?>(null) }
-    var showHill by remember { mutableStateOf(false) }
-    var bsiLayer by remember { mutableStateOf<RasterLayer?>(null) }
-    var showBsi by remember { mutableStateOf(false) }
-''')
-
-# التظليل: مصدر جاهز (بلا خادم ولا مفاتيح) فوق الصور الفضائية
-_map_replace(_MS, '                    satLayer = sat\n',
-'''                    satLayer = sat
-                    val hillTiles = TileSet("2.2.0", HILL_URL)
-                    hillTiles.setMaxZoom(15f)
-                    style.addSource(RasterSource("hill", hillTiles, 256))
-                    val hill = RasterLayer("hill", "hill")
-                    hill.setProperties(PropertyFactory.visibility(Property.NONE), PropertyFactory.rasterOpacity(0.6f))
-                    style.addLayerAbove(hill, "sat")
-                    hillLayer = hill
-''')
-
-_map_replace(_MS, '    LaunchedEffect(satLayer, showSat) {\n',
-'''    LaunchedEffect(hillLayer, showHill) {
-        hillLayer?.setProperties(PropertyFactory.visibility(if (showHill) Property.VISIBLE else Property.NONE))
-    }
-    LaunchedEffect(satLayer, showSat) {
-''')
-
-# BSI: نفس آلية NDVI عبر الخادم
-_map_replace(_MS, '    val here = vm.location\n', r'''    LaunchedEffect(map, showBsi) {
-        val m = map ?: return@LaunchedEffect
-        val existing = bsiLayer
-        if (existing != null) {
-            existing.setProperties(PropertyFactory.visibility(if (showBsi) Property.VISIBLE else Property.NONE))
-            return@LaunchedEffect
-        }
-        if (!showBsi) return@LaunchedEffect
-        val link = s2SessionUrl(ctx, "bsi")
-        val tiles: String? = if (link.isEmpty()) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                val c = java.net.URL(link).openConnection() as java.net.HttpURLConnection
-                try {
-                    c.connectTimeout = 15_000
-                    c.readTimeout = 20_000
-                    if (c.responseCode != 200) null
-                    else JSONObject(c.inputStream.bufferedReader().use { it.readText() }).getString("tiles")
-                } finally {
-                    c.disconnect()
-                }
-            }.getOrNull()
-        }
-        if (tiles == null) {
-            showBsi = false
-            android.widget.Toast.makeText(ctx, t("طبقة التربة غير متاحة الآن", "Bare-soil layer unavailable right now"),
-                android.widget.Toast.LENGTH_LONG).show()
-            return@LaunchedEffect
-        }
-        m.getStyle { style ->
-            val set = TileSet("2.2.0", tiles)
-            set.setMinZoom(10f)
-            set.setMaxZoom(14f)
-            style.addSource(RasterSource("bsi", set, 256))
-            val layer = RasterLayer("bsi", "bsi")
-            layer.setProperties(PropertyFactory.rasterOpacity(0.75f))
-            style.addLayerAbove(layer, "sat")
-            bsiLayer = layer
-        }
-    }
-    val here = vm.location
-''')
-
-_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi).count { it }',
-              'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi, showHill, showBsi).count { it }')
-
-_map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFF9E9D24), showNdvi) { showNdvi = it }',
-'''androidx.compose.ui.graphics.Color(0xFF9E9D24), showNdvi) { showNdvi = it }
-                        layer(t("تظليل التضاريس", "Hillshade"),
-                            t("يكشف التلال والخنادق والأسوار الترابية الخفيفة، قرّب الخريطة", "Reveals low mounds, ditches and earth walls; zoom in"),
-                            androidx.compose.ui.graphics.Color(0xFF757575), showHill) { showHill = it }
-                        layer(t("التربة العارية (BSI)", "Bare soil (BSI)"),
-                            t("Sentinel-2، آخر 3 أشهر. تغيّر لون التربة فوق أساسات مدفونة. تظهر عند التكبير 10 فأكثر", "Sentinel-2, last 3 months. Soil colour changes over buried foundations. Shows at zoom 10+"),
-                            androidx.compose.ui.graphics.Color(0xFFD84315), showBsi) { showBsi = it }''')
-
-print(">> MAP: hillshade + bare soil (BSI) layers added.")
-
-
-
-# ============================================================
-# الخريطة: الطرق الرومانية (Itiner-e) — من خادمنا، تُحمَّل حسب الشاشة
-# ============================================================
-_map_replace(_MS, 'import org.maplibre.android.style.layers.CircleLayer\n',
-              'import org.maplibre.android.style.layers.CircleLayer\nimport org.maplibre.android.style.layers.LineLayer\n')
-
-_map_replace(_MS, '/** تظليل التضاريس (Esri).', '''/** طلب GET بسيط يعيد (رمز الاستجابة، النص). رمز -1 عند فشل الاتصال. */
-private suspend fun httpGetText(url: String): Pair<Int, String?> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+/** طلب GET بسيط يعيد (رمز الاستجابة، النص). رمز -1 عند فشل الاتصال. */
+internal suspend fun httpGetText(url: String): Pair<Int, String?> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
     runCatching {
         val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
         try {
@@ -8233,17 +8092,130 @@ private suspend fun httpGetText(url: String): Pair<Int, String?> = kotlinx.corou
     }.getOrDefault(Pair(-1, null))
 }
 
-/** تظليل التضاريس (Esri).''')
+/** تضيف كل الطبقات ذات الرابط المباشر (مخفية) إلى النمط. */
+fun addStaticRasterLayers(style: Style, out: MutableMap<String, RasterLayer>) {
+    for (d in MAP_RASTER_LAYERS) {
+        val url = d.tileUrl ?: continue
+        addRasterLayer(style, d, url, out)
+    }
+}
 
-_map_replace(_MS, '    var showBsi by remember { mutableStateOf(false) }\n',
-'''    var showBsi by remember { mutableStateOf(false) }
+/** تضيف طبقة جلسة بعد أن يعطينا الخادم رابطها. */
+fun addSessionRasterLayer(style: Style, d: RasterLayerDef, url: String, out: MutableMap<String, RasterLayer>) {
+    addRasterLayer(style, d, url, out)
+}
+
+private fun addRasterLayer(style: Style, d: RasterLayerDef, url: String, out: MutableMap<String, RasterLayer>) {
+    if (style.getSource(d.id) != null) return
+    val tiles = TileSet("2.2.0", url)
+    tiles.setMinZoom(d.minZoom)
+    tiles.setMaxZoom(d.maxZoom)
+    style.addSource(RasterSource(d.id, tiles, 256))
+    val layer = RasterLayer(d.id, d.id)
+    layer.setProperties(PropertyFactory.visibility(Property.NONE), PropertyFactory.rasterOpacity(d.opacity))
+    if (style.getLayer(d.aboveId) != null) style.addLayerAbove(layer, d.aboveId) else style.addLayer(layer)
+    out[d.id] = layer
+}
+'''
+
+# --- حالة الطبقات (مجموعة المفعّل + الطبقات المضافة) ---
+_map_replace(_MS, '    var showFishing by remember { mutableStateOf(false) }\n',
+'''    var showFishing by remember { mutableStateOf(false) }
+    var rasterOn by remember { mutableStateOf(setOf<String>()) }              // معرّفات الطبقات النقطية المفعّلة
+    val rasterLayers = remember { mutableStateMapOf<String, RasterLayer>() }   // الطبقات المضافة إلى النمط
+''')
+
+# --- إضافة الطبقات ذات الرابط المباشر عند تحميل النمط ---
+_map_replace(_MS, '                    shipsLayer = density("ships", "vesseldensity_allavg")\n',
+'''                    shipsLayer = density("ships", "vesseldensity_allavg")
+                    addStaticRasterLayers(style, rasterLayers)
+''')
+
+# --- تبديل الظهور ---
+_map_replace(_MS, '        fishingLayer?.setProperties(PropertyFactory.visibility(if (showFishing) Property.VISIBLE else Property.NONE))\n    }\n',
+'''        fishingLayer?.setProperties(PropertyFactory.visibility(if (showFishing) Property.VISIBLE else Property.NONE))
+    }
+    LaunchedEffect(rasterOn, rasterLayers.size) {
+        rasterLayers.forEach { (id, layer) ->
+            layer.setProperties(PropertyFactory.visibility(if (id in rasterOn) Property.VISIBLE else Property.NONE))
+        }
+    }
+''')
+
+# --- طبقات الجلسة (عبر الخادم): تُنشأ عند أول تفعيل ---
+_map_replace(_MS, '    val here = vm.location\n', r'''    LaunchedEffect(map, rasterOn) {
+        val m = map ?: return@LaunchedEffect
+        for (d in MAP_RASTER_LAYERS) {
+            val key = d.serverKey ?: continue
+            if (d.id !in rasterOn || rasterLayers.containsKey(d.id)) continue
+            val link = serverSessionUrl(ctx, key)
+            val (code, body) = if (link.isEmpty()) Pair(-1, null) else httpGetText(link)
+            val tiles = if (code == 200 && body != null) runCatching { JSONObject(body).getString("tiles") }.getOrNull() else null
+            if (tiles == null) {
+                rasterOn = rasterOn - d.id
+                android.widget.Toast.makeText(ctx, t("الطبقة غير متاحة الآن: ", "Layer unavailable right now: ") + t(d.titleAr, d.titleEn),
+                    android.widget.Toast.LENGTH_LONG).show()
+                continue
+            }
+            m.getStyle { style -> addSessionRasterLayer(style, d, tiles, rasterLayers) }
+        }
+    }
+    val here = vm.location
+''')
+
+# --- صفوف النافذة: تُولَّد من السجلّ بعد صف المناجم ---
+_map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }',
+'''androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }
+                        // registry-rows-start
+                        MAP_RASTER_LAYERS.forEach { d ->
+                            val paid = d.access == LayerAccess.PAID
+                            layer(
+                                t(d.titleAr, d.titleEn) + if (paid) t("  (مدفوعة)", "  (paid)") else "",
+                                t(d.noteAr, d.noteEn), d.color, d.id in rasterOn
+                            ) { on ->
+                                if (on && paid && !paidLayersUnlocked(ctx)) {
+                                    android.widget.Toast.makeText(ctx, t("هذه الطبقة مدفوعة", "This layer is a paid feature"),
+                                        android.widget.Toast.LENGTH_LONG).show()
+                                } else {
+                                    rasterOn = if (on) rasterOn + d.id else rasterOn - d.id
+                                }
+                            }
+                        }
+                        // registry-rows-end''')
+
+# --- العدّاد والإسناد ---
+_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines).count { it }',
+                  'listOf(showMinerals, showShips, showFishing, showArch, showMines).count { it } + rasterOn.size')
+_map_replace(_MS, 'EMODnet Human Activities (CC BY 4.0)"',
+                  'EMODnet Human Activities (CC BY 4.0)" + MAP_RASTER_LAYERS.filter { it.id in rasterOn }.map { it.attribution }.filter { it.isNotEmpty() }.distinct().joinToString("") { ", " + it }')
+
+print(">> MAP: raster layers registry (MapLayers.kt): sat, hillshade, NDVI, BSI; free/paid ready.")
+
+
+
+
+
+
+
+
+
+
+
+# ============================================================
+# الخريطة: الطرق الرومانية (Itiner-e) — من خادمنا، تُحمَّل حسب الشاشة
+# ============================================================
+_map_replace(_MS, 'import org.maplibre.android.style.layers.CircleLayer\n',
+              'import org.maplibre.android.style.layers.CircleLayer\nimport org.maplibre.android.style.layers.LineLayer\n')
+
+_map_replace(_MS, '    var rasterOn by remember { mutableStateOf(setOf<String>()) }              // معرّفات الطبقات النقطية المفعّلة\n',
+'''    var rasterOn by remember { mutableStateOf(setOf<String>()) }              // معرّفات الطبقات النقطية المفعّلة
     var roadSources by remember { mutableStateOf<List<GeoJsonSource>>(emptyList()) }   // [مؤكدة، مقدَّرة]
     var roadLayers by remember { mutableStateOf<List<LineLayer>>(emptyList()) }
     var showRoads by remember { mutableStateOf(false) }
 ''')
 
-_map_replace(_MS, '                    hillLayer = hill\n',
-'''                    hillLayer = hill
+_map_replace(_MS, '                    addStaticRasterLayers(style, rasterLayers)\n',
+'''                    addStaticRasterLayers(style, rasterLayers)
                     val roadsSure = GeoJsonSource("roads-sure")
                     val roadsGuess = GeoJsonSource("roads-guess")
                     style.addSource(roadsSure)
@@ -8264,11 +8236,11 @@ _map_replace(_MS, '                    hillLayer = hill\n',
                     roadLayers = listOf(sureLine, guessLine)
 ''')
 
-_map_replace(_MS, '    LaunchedEffect(hillLayer, showHill) {\n',
+_map_replace(_MS, '    LaunchedEffect(rasterOn, rasterLayers.size) {\n',
 '''    LaunchedEffect(roadLayers, showRoads) {
         roadLayers.forEach { it.setProperties(PropertyFactory.visibility(if (showRoads) Property.VISIBLE else Property.NONE)) }
     }
-    LaunchedEffect(hillLayer, showHill) {
+    LaunchedEffect(rasterOn, rasterLayers.size) {
 ''')
 
 # تحميل الطرق حسب الشاشة بعد توقف التحريك. أول طلب قد يردّ 202 (الخادم يجهّز البيانات) فننتظر ونعيد
@@ -8308,16 +8280,16 @@ _map_replace(_MS, '    val here = vm.location\n', r'''    LaunchedEffect(camIdle
     val here = vm.location
 ''')
 
-_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi, showHill, showBsi).count { it }',
-              'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi, showHill, showBsi, showRoads).count { it }')
+_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines).count { it } + rasterOn.size',
+              'listOf(showMinerals, showShips, showFishing, showArch, showMines, showRoads).count { it } + rasterOn.size')
 
-_map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFFD84315), showBsi) { showBsi = it }',
-'''androidx.compose.ui.graphics.Color(0xFFD84315), showBsi) { showBsi = it }
+_map_replace(_MS, '                        // registry-rows-end',
+'''                        // registry-rows-end
                         layer(t("الطرق الرومانية", "Roman roads"),
                             t("Itiner-e: أحمر متصل = طريق رئيسي، برتقالي متقطع = ثانوي. تظهر عند التكبير 7 فأكثر", "Itiner-e: solid red = main road, dashed orange = secondary road. Shows at zoom 7+"),
                             androidx.compose.ui.graphics.Color(0xFFB71C1C), showRoads) { showRoads = it }''')
 
-_map_replace(_MS, 'Contains modified Copernicus Sentinel data"', 'Contains modified Copernicus Sentinel data, Roman roads: Itiner-e (CC BY 4.0)"')
+_map_replace(_MS, '.distinct().joinToString("") { ", " + it }', '.distinct().joinToString("") { ", " + it } + (if (showRoads) ", Roman roads: Itiner-e (CC BY 4.0)" else "")')
 
 print(">> MAP: Roman roads (Itiner-e) layer added.")
 
@@ -8413,19 +8385,16 @@ _map_replace(_MS, 'onClick = { searchPlaces(listOfNotNull("arch".takeIf { showAr
 _map_replace(_MS, '            if (showArch || showMines) TextButton(', '            if (showArch || showMines || showBurial) TextButton(')
 _map_replace(_MS, '        if (showArch || showMines) Text(vm.placesStatus', '        if (showArch || showMines || showBurial) Text(vm.placesStatus')
 
-_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi, showHill, showBsi, showRoads).count { it }',
-                  'listOf(showMinerals, showShips, showFishing, showArch, showMines, showBurial, showSat, showNdvi, showHill, showBsi, showRoads).count { it }')
+_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines, showRoads).count { it } + rasterOn.size',
+                  'listOf(showMinerals, showShips, showFishing, showArch, showMines, showBurial, showRoads).count { it } + rasterOn.size')
 
-_map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }',
-'''androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }
-                        layer(t("مدافن مسجّلة", "Registered burials"),
+_map_replace(_MS, '                        // registry-rows-start',
+'''                        layer(t("مدافن مسجّلة", "Registered burials"),
                             t("OpenStreetMap: أكوام ترابية ومدافن حجرية ونكروبولات. المسجّل محدود، فقرّب الخريطة", "OpenStreetMap: tumuli, stone tombs, necropoleis. Only what is mapped; zoom in"),
                             androidx.compose.ui.graphics.Color(0xFF5D4037), showBurial) { showBurial = it; if (it) searchPlaces(listOf("burial")) }''')
 
-# صور أقمار صناعية: تكبير أعلى حيث تتوفر دقة عالية (حيث لا تتوفر تظهر بلاطات رمادية)
-_map_replace(_MS, 'satTiles.setMaxZoom(17f)', 'satTiles.setMaxZoom(19f)')
 
-print(">> MAP: burials layer (OSM) + satellite zoom up to 19.")
+print(">> MAP: burials layer (OSM).")
 
 
 if __name__ == "__main__":
