@@ -8376,5 +8376,57 @@ _map_replace(_MS, 't("تعذر تحميل الطرق الرومانية", "Could
               't("تعذر تحميل الطرق الرومانية (رمز $code)", "Could not load Roman roads (code $code)")')
 print(">> MAP: Roman roads error toast shows the HTTP code.")
 
+
+# ============================================================
+# الخريطة: طبقة المدافن المسجّلة (OpenStreetMap) + رفع تكبير الصور الفضائية إلى 19
+# ============================================================
+_map_replace(_MS, r'''        val filters = if (kind == "arch") listOf("[\"historic\"=\"archaeological_site\"]")
+''', r'''        val filters = if (kind == "burial") listOf("[\"historic\"=\"tomb\"]", "[\"tomb\"]", "[\"megalith_type\"]", "[\"historic\"=\"tumulus\"]",
+                "[\"historic\"=\"archaeological_site\"][\"site_type\"~\"^(tumulus|megalith|tomb|necropolis|cemetery)\"]")
+            else if (kind == "arch") listOf("[\"historic\"=\"archaeological_site\"]")
+''')
+_map_replace(_MS, r'''listOf("resource", "man_made", "landuse", "industrial", "historic")''',
+                  r'''listOf("resource", "man_made", "landuse", "industrial", "site_type", "megalith_type", "tomb", "historic")''')
+_map_replace(_MS, r'''+ if (kind == "mines") " ($type)" else ""''', r'''+ if (kind == "mines" || kind == "burial") " ($type)" else ""''')
+
+_map_replace(_MS, r'''val label = if (kind == "arch") t("أثرية", "archaeological") else t("مناجم وموارد", "mines")''',
+                  r'''val label = when (kind) {
+                    "arch" -> t("أثرية", "archaeological")
+                    "burial" -> t("مدافن", "burials")
+                    else -> t("مناجم وموارد", "mines")
+                }''')
+
+_map_replace(_MS, '    var showMines by remember { mutableStateOf(false) }\n',
+                  '    var showMines by remember { mutableStateOf(false) }\n    var showBurial by remember { mutableStateOf(false) }\n')
+_map_replace(_MS, 'LaunchedEffect(placeSources, vm.places, showArch, showMines) {', 'LaunchedEffect(placeSources, vm.places, showArch, showMines, showBurial) {')
+_map_replace(_MS, 'val visible = if (kind == "arch") showArch else showMines',
+                  'val visible = when (kind) { "arch" -> showArch; "burial" -> showBurial; else -> showMines }')
+_map_replace(_MS, 'listOf("arch" to "#8e24aa", "mines" to "#ff8f00")', 'listOf("arch" to "#8e24aa", "mines" to "#ff8f00", "burial" to "#5d4037")')
+_map_replace(_MS, '"arch-dots", "mines-dots"', '"arch-dots", "mines-dots", "burial-dots"')
+
+_map_replace(_MS, 'LaunchedEffect(camIdle, showArch, showMines) {', 'LaunchedEffect(camIdle, showArch, showMines, showBurial) {')
+_map_replace(_MS, 'if (!showArch && !showMines) return@LaunchedEffect', 'if (!showArch && !showMines && !showBurial) return@LaunchedEffect')
+_map_replace(_MS, 'vm.loadPlaces(listOfNotNull("arch".takeIf { showArch }, "mines".takeIf { showMines }),',
+                  'vm.loadPlaces(listOfNotNull("arch".takeIf { showArch }, "mines".takeIf { showMines }, "burial".takeIf { showBurial }),')
+_map_replace(_MS, 'onClick = { searchPlaces(listOfNotNull("arch".takeIf { showArch }, "mines".takeIf { showMines })) },',
+                  'onClick = { searchPlaces(listOfNotNull("arch".takeIf { showArch }, "mines".takeIf { showMines }, "burial".takeIf { showBurial })) },')
+_map_replace(_MS, '            if (showArch || showMines) TextButton(', '            if (showArch || showMines || showBurial) TextButton(')
+_map_replace(_MS, '        if (showArch || showMines) Text(vm.placesStatus', '        if (showArch || showMines || showBurial) Text(vm.placesStatus')
+
+_map_replace(_MS, 'listOf(showMinerals, showShips, showFishing, showArch, showMines, showSat, showNdvi, showHill, showBsi, showRoads).count { it }',
+                  'listOf(showMinerals, showShips, showFishing, showArch, showMines, showBurial, showSat, showNdvi, showHill, showBsi, showRoads).count { it }')
+
+_map_replace(_MS, 'androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }',
+'''androidx.compose.ui.graphics.Color(0xFFFF8F00), showMines) { showMines = it; if (it) searchPlaces(listOf("mines")) }
+                        layer(t("مدافن مسجّلة", "Registered burials"),
+                            t("OpenStreetMap: أكوام ترابية ومدافن حجرية ونكروبولات. المسجّل محدود، فقرّب الخريطة", "OpenStreetMap: tumuli, stone tombs, necropoleis. Only what is mapped; zoom in"),
+                            androidx.compose.ui.graphics.Color(0xFF5D4037), showBurial) { showBurial = it; if (it) searchPlaces(listOf("burial")) }''')
+
+# صور أقمار صناعية: تكبير أعلى حيث تتوفر دقة عالية (حيث لا تتوفر تظهر بلاطات رمادية)
+_map_replace(_MS, 'satTiles.setMaxZoom(17f)', 'satTiles.setMaxZoom(19f)')
+
+print(">> MAP: burials layer (OSM) + satellite zoom up to 19.")
+
+
 if __name__ == "__main__":
     main()
