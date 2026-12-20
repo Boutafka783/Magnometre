@@ -8398,5 +8398,150 @@ _map_replace(_MS, '                        // registry-rows-start',
 print(">> MAP: burials layer (OSM).")
 
 
+
+# ============================================================
+# الخادم: يجرّب Enzonic أولاً ثم Render عند الفشل (الدفع، رفع المجتمع، الخرائط، طبقة الصيد)
+# ============================================================
+FILES["app/src/main/java/io/mycompany/gradiometer/net/ServerBases.kt"] = r'''package io.mycompany.gradiometer.net
+
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** خوادمنا بالترتيب: الأول يُجرَّب أولاً، وعند فشله ننتقل للثاني. لتغيير الترتيب أو إضافة خادم عدّل ALL فقط. */
+object ServerBases {
+    const val PRIMARY = "https://voiceassistantfinal.enzonic.dev"
+    const val BACKUP = "https://voiceassistantfinal-1.onrender.com"
+    val ALL: List<String> = listOf(PRIMARY, BACKUP)
+
+    /**
+     * GET يجرّب الخوادم بالترتيب ويرجع أول نتيجة رمزها ضمن [accept]، وإلا آخر نتيجة (رمزها -1 عند تعذر الاتصال).
+     * يُستدعى من خيط IO.
+     */
+    fun getBlocking(path: String, accept: Set<Int> = setOf(200, 202)): Pair<Int, String?> {
+        var last: Pair<Int, String?> = Pair(-1, null)
+        for (base in ALL) {
+            val r: Pair<Int, String?> = runCatching {
+                val c = URL(base + path).openConnection() as HttpURLConnection
+                try {
+                    c.connectTimeout = 10_000
+                    c.readTimeout = 40_000
+                    c.setRequestProperty("Accept", "application/json")
+                    val code = c.responseCode
+                    val body = if (code in 200..299) c.inputStream.bufferedReader().use { it.readText() } else null
+                    Pair(code, body)
+                } finally {
+                    c.disconnect()
+                }
+            }.getOrDefault(Pair(-1, null))
+            if (r.first in accept) return r
+            last = r
+        }
+        return last
+    }
+
+    suspend fun get(path: String, accept: Set<Int> = setOf(200, 202)): Pair<Int, String?> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { getBlocking(path, accept) }
+}
+'''
+
+_PAY = "app/src/main/java/io/mycompany/gradiometer/billing/PaymentGateway.kt"
+_SUP = "app/src/main/java/io/mycompany/gradiometer/community/SupabaseStorage.kt"
+_ML = "app/src/main/java/io/mycompany/gradiometer/map/MapLayers.kt"
+_GLOBE = "app/src/main/assets/globe.html"
+
+# --- الدفع: طلبات POST تُجرَّب على الخوادم بالترتيب (الطلبات محفوظة في Firestore المشترك فلا مشكلة في التبديل) ---
+_map_replace(_PAY, '    const val SERVER_BASE = "https://voiceassistantfinal-1.onrender.com"',
+                   '    const val SERVER_BASE = io.mycompany.gradiometer.net.ServerBases.PRIMARY')
+_map_replace(_PAY, '''    private suspend fun postJson(path: String, body: JSONObject): Pair<Int, String> =
+        withContext(Dispatchers.IO) {
+            val conn = URL(BillingConfig.SERVER_BASE + path).openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 30_000
+''', '''    private suspend fun postJson(path: String, body: JSONObject): Pair<Int, String> {
+        var last: Pair<Int, String>? = null
+        var lastError: Exception? = null
+        for (base in io.mycompany.gradiometer.net.ServerBases.ALL) {
+            try {
+                val r = postJsonTo(base + path, body)
+                if (r.first in 500..599) { last = r; continue }   // خطأ خادم: جرّب الثاني
+                return r
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        return last ?: throw (lastError ?: IllegalStateException("الخادم غير متاح"))
+    }
+
+    private suspend fun postJsonTo(url: String, body: JSONObject): Pair<Int, String> =
+        withContext(Dispatchers.IO) {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 12_000
+''')
+
+# --- رفع صور المجتمع ---
+_map_replace(_SUP, '''    private const val SERVER = "https://voiceassistantfinal-1.onrender.com"
+
+    val isConfigured: Boolean get() = SERVER.startsWith("https://")
+''', '''    val isConfigured: Boolean get() = io.mycompany.gradiometer.net.ServerBases.ALL.all { it.startsWith("https://") }
+''')
+_map_replace(_SUP, '''    private fun post(route: String, type: String, body: ByteArray): String {
+        val conn = URL(SERVER.trimEnd('/') + route).openConnection() as HttpURLConnection''',
+'''    private fun post(route: String, type: String, body: ByteArray): String {
+        var last: IOException? = null
+        for (base in io.mycompany.gradiometer.net.ServerBases.ALL) {
+            try {
+                return postTo(base, route, type, body)
+            } catch (e: IOException) {
+                last = e
+            }
+        }
+        throw last ?: IOException("Server unreachable")
+    }
+
+    private fun postTo(base: String, route: String, type: String, body: ByteArray): String {
+        val conn = URL(base.trimEnd('/') + route).openConnection() as HttpURLConnection''')
+
+# --- طبقات الجلسة (Esri / NDVI / BSI): مسار نسبي + تجربة الخوادم بالترتيب ---
+_map_replace(_ML, 'fun serverSessionUrl(ctx: Context, key: String): String {', 'fun serverSessionPath(ctx: Context, key: String): String {')
+_map_replace(_ML, '    return io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE + "/api/" + key + "/session?deviceId=" +',
+                   '    return "/api/" + key + "/session?deviceId=" +')
+_map_replace(_MS, 'val link = serverSessionUrl(ctx, key)', 'val link = serverSessionPath(ctx, key)')
+_map_replace(_MS, 'val (code, body) = if (link.isEmpty()) Pair(-1, null) else httpGetText(link)',
+                  'val (code, body) = if (link.isEmpty()) Pair(-1, null) else io.mycompany.gradiometer.net.ServerBases.get(link, setOf(200))')
+
+# --- الطرق الرومانية: 202 (قيد التجهيز) يُعاد فوراً دون القفز للخادم الثاني ---
+_map_replace(_MS, 'val url = io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE + "/api/places/roman-roads?s=" + (south - padLat) +',
+                  'val url = "/api/places/roman-roads?s=" + (south - padLat) +')
+_map_replace(_MS, 'val (code, body) = httpGetText(url)', 'val (code, body) = io.mycompany.gradiometer.net.ServerBases.get(url)')
+
+# --- Pleiades عبر الخادم ---
+_map_replace(_MS, '''        val rows = getJson(io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE +
+            "/api/places/pleiades?s=$s&w=$w&n=$n&e=$e").getJSONArray("places")''',
+'''        val res = io.mycompany.gradiometer.net.ServerBases.getBlocking("/api/places/pleiades?s=$s&w=$w&n=$n&e=$e", setOf(200))
+        val rows = JSONObject(res.second ?: throw java.io.IOException("HTTP ${res.first}")).getJSONArray("places")''')
+
+# --- طبقة الصيد (WebView): رابطان، والصفحة تجرّب الثاني إن فشل الأول ---
+_map_replace(_MS, 'private fun gfwSessionUrl(ctx: Context): String {', 'private fun gfwSessionUrl(ctx: Context, index: Int = 0): String {')
+_map_replace(_MS, 'return io.mycompany.gradiometer.billing.BillingConfig.SERVER_BASE + "/api/gfw/session?deviceId=" +',
+                  'return io.mycompany.gradiometer.net.ServerBases.ALL[index] + "/api/gfw/session?deviceId=" +')
+_map_replace(_MS, '.put("gfwSession", gfwSessionUrl(ctx))', '.put("gfwSession", gfwSessionUrl(ctx)).put("gfwSessionBackup", gfwSessionUrl(ctx, 1))')
+_map_replace(_GLOBE, '''  fetch(data.gfwSession)
+    .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+''', '''  fetch(data.gfwSession)
+    .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    .catch(function (e) {   // الخادم الأول فشل: جرّب الثاني
+      if (!data.gfwSessionBackup) throw e;
+      return fetch(data.gfwSessionBackup).then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); });
+    })
+''')
+
+print(">> SERVER: Enzonic first, Render as fallback (payments, community upload, maps, fishing layer).")
+
+
 if __name__ == "__main__":
     main()
