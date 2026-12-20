@@ -8024,10 +8024,10 @@ data class RasterLayerDef(
 val MAP_RASTER_LAYERS: List<RasterLayerDef> = listOf(
     RasterLayerDef(
         id = "sat",
-        titleAr = "صور أقمار صناعية", titleEn = "Satellite imagery",
+        titleAr = "صور أقمار صناعية (Esri)", titleEn = "Satellite imagery (Esri)",
         noteAr = "لفحص آثار الجدران وتغيّر لون التربة والمحاصيل، قرّب الخريطة",
         noteEn = "To spot wall traces and soil/crop colour changes, zoom in",
-        color = Color(0xFF2E7D32),
+        color = Color(0xFF1E88E5),   // أزرق: طبقات Esri
         // صور Esri الرسمية: الخادم (index.js) يعطي التطبيق رابطًا برمز مؤقت. لجعلها مدفوعة غيّر الحقل التالي إلى LayerAccess.PAID.
         serverKey = "esri-sat", access = LayerAccess.FREE,
         maxZoom = 19f,
@@ -8035,10 +8035,10 @@ val MAP_RASTER_LAYERS: List<RasterLayerDef> = listOf(
     ),
     RasterLayerDef(
         id = "hill",
-        titleAr = "تظليل التضاريس", titleEn = "Hillshade",
+        titleAr = "تظليل التضاريس (Esri)", titleEn = "Hillshade (Esri)",
         noteAr = "يكشف التلال والخنادق والأسوار الترابية الخفيفة، قرّب الخريطة",
         noteEn = "Reveals low mounds, ditches and earth walls; zoom in",
-        color = Color(0xFF757575),
+        color = Color(0xFF3949AB),   // نيلي: طبقات Esri
         serverKey = "esri-hill",
         maxZoom = 15f, opacity = 0.6f, aboveId = "sat",
         attribution = "Esri World Hillshade"
