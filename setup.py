@@ -8543,5 +8543,84 @@ _map_replace(_GLOBE, '''  fetch(data.gfwSession)
 print(">> SERVER: Enzonic first, Render as fallback (payments, community upload, maps, fishing layer).")
 
 
+# ============================================================
+# الخريطة: إبراز المدافن المسجّلة + نوع «موقع مشتبه» مع ملاحظة وتاريخ
+# ============================================================
+_map_replace(_MS, '"burial" to "#5d4037"', '"burial" to "#00e5ff"')
+_map_replace(_MS, 'PropertyFactory.circleRadius(7f),', 'PropertyFactory.circleRadius(if (kind == "burial") 11f else 7f),')
+_map_replace(_MS, 'val time: Long)', 'val time: Long, val note: String = "")')
+_map_replace(_MS, '"nav" to ("نقطة ملاحة" to "Nav"))', '"nav" to ("نقطة ملاحة" to "Nav"), "suspect" to ("موقع مشتبه" to "Suspected site"))')
+_map_replace(_MS, 'fun add(kind: String, lat: Double, lon: Double) {', 'fun add(kind: String, lat: Double, lon: Double, note: String = "") {')
+_map_replace(_MS, 'Waypoint(kind, lat, lon, System.currentTimeMillis())', 'Waypoint(kind, lat, lon, System.currentTimeMillis(), note.trim())')
+_map_replace(_MS, '.put("t", it.time)) }', '.put("t", it.time).put("n", it.note)) }')
+_map_replace(_MS, 'o.getLong("t")) }', 'o.getLong("t"), o.optString("n")) }')
+_map_replace(_MS, """    pressed?.let { p ->
+        AlertDialog(""", """    pressed?.let { p ->
+        var note by remember(p) { mutableStateOf("") }
+        AlertDialog(""")
+_map_replace(_MS, """Column { KINDS.forEach { (k, _) -> TextButton(onClick = { vm.add(k, p.latitude, p.longitude); pressed = null }) { Text(kindName(k)) } } }""",
+    """Column {
+                    OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text(t("ملاحظة", "Note")) })
+                    KINDS.forEach { (k, _) -> TextButton(onClick = { vm.add(k, p.latitude, p.longitude, note); pressed = null }) { Text(kindName(k)) } }
+                }""")
+_map_replace(_MS, 'Text("${kindName(w.kind)}  %.4f, %.4f".format(w.lat, w.lon))',
+    """Text("${kindName(w.kind)}  %.4f, %.4f".format(w.lat, w.lon))
+                        Text(java.text.DateFormat.getDateInstance().format(java.util.Date(w.time)) + if (w.note.isEmpty()) "" else " • " + w.note)""")
+
+
+# الخريطة: رقم ثابت لكل نقطة محفوظة مع إحداثيات GPS
+_map_replace(_MS, 'val note: String = "")', 'val note: String = "", val num: Int = 0)')
+_map_replace(_MS, 'System.currentTimeMillis(), note.trim())', 'System.currentTimeMillis(), note.trim(), nextNumber())')
+_map_replace(_MS, '    private fun savePoints() {', """    // العداد محفوظ حتى لا يتكرر الرقم بعد الحذف
+    private fun nextNumber(): Int {
+        val n = maxOf(prefs.getInt("last_num", 0), points.maxOfOrNull { it.num } ?: 0) + 1
+        prefs.edit().putInt("last_num", n).apply()
+        return n
+    }
+
+    private fun savePoints() {""")
+_map_replace(_MS, '.put("n", it.note)) }', '.put("n", it.note).put("i", it.num)) }')
+_map_replace(_MS, 'List(a.length()) { a.getJSONObject(it).let { o ->', 'List(a.length()) { idx -> a.getJSONObject(idx).let { o ->')
+_map_replace(_MS, 'o.optString("n")) }', 'o.optString("n"), o.optInt("i", idx + 1)) }')
+_map_replace(_MS, '.title(kindName(it.kind))) }', '.title("#${it.num} ${kindName(it.kind)}").snippet("%.6f, %.6f".format(java.util.Locale.US, it.lat, it.lon))) }')
+_map_replace(_MS, 'Text("${kindName(w.kind)}  %.4f, %.4f".format(w.lat, w.lon))', 'Text("#${w.num}  ${kindName(w.kind)}\\nGPS: " + "%.6f, %.6f".format(java.util.Locale.US, w.lat, w.lon))')
+
+
+# الخريطة: نسخ إحداثيات GPS بالضغط المطوّل + خانة بحث بالإحداثيات
+_map_replace(_MS, '    var target by mutableStateOf<Waypoint?>(null)\n', '    var target by mutableStateOf<Waypoint?>(null)\n    var found by mutableStateOf<LatLng?>(null)\n')
+_map_replace(_MS, 'vm.target, vm.trawl.hauls, vm.trawl.follow) {', 'vm.target, vm.trawl.hauls, vm.trawl.follow, vm.found) {')
+_map_replace(_MS, '        vm.points.forEach { m.addMarker(', """        vm.found?.let { m.addMarker(MarkerOptions().position(it).title(t("نتيجة البحث", "Search result"))) }
+        vm.points.forEach { m.addMarker(""")
+
+# عند فتح نافذة الحفظ تُنسخ الإحداثيات تلقائياً
+_map_replace(_MS, '        var note by remember(p) { mutableStateOf("") }\n', r"""        var note by remember(p) { mutableStateOf("") }
+        val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+        val gps = "%.6f, %.6f".format(java.util.Locale.US, p.latitude, p.longitude)
+        LaunchedEffect(p) { clipboard.setText(androidx.compose.ui.text.AnnotatedString(gps)) }
+""")
+_map_replace(_MS, 'OutlinedTextField(value = note,', 'Text(t("نُسخت الإحداثيات: ", "Copied: ") + gps)\n                    OutlinedTextField(value = note,')
+
+# خانة البحث فوق الخريطة مباشرة
+_map_replace(_MS, '        AndroidView(factory', r"""        var query by remember { mutableStateOf("") }
+        var badQuery by remember { mutableStateOf(false) }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = query, onValueChange = { query = it; badQuery = false; if (it.isEmpty()) vm.found = null },
+                modifier = Modifier.weight(1f), singleLine = true, isError = badQuery,
+                label = { Text(if (badQuery) t("صيغة غير صحيحة", "Invalid format") else t("ابحث: خط العرض, خط الطول", "Search: lat, lon")) })
+            Button(onClick = {
+                // يقبل الأرقام العربية والفاصلة العربية
+                val clean = query.map { c -> when (c) { in '٠'..'٩' -> '0' + (c - '٠'); '٫' -> '.'; '،' -> ','; else -> c } }.joinToString("")
+                val parts = clean.trim().split(Regex("[,\\s]+")).mapNotNull { it.toDoubleOrNull() }
+                val m = map
+                if (parts.size == 2 && parts[0] in -90.0..90.0 && parts[1] in -180.0..180.0 && m != null) {
+                    val at = LatLng(parts[0], parts[1])
+                    vm.found = at; centered = true; badQuery = false
+                    m.animateCamera(CameraUpdateFactory.newLatLngZoom(at, 17.0))
+                } else badQuery = true
+            }) { Text(t("بحث", "Go")) }
+        }
+        AndroidView(factory""")
+
+
 if __name__ == "__main__":
     main()
