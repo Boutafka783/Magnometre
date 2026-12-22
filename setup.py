@@ -8060,6 +8060,27 @@ val MAP_RASTER_LAYERS: List<RasterLayerDef> = listOf(
         color = Color(0xFFD84315),
         serverKey = "bsi", minZoom = 10f, maxZoom = 14f, opacity = 0.75f, aboveId = "sat",
         attribution = "Contains modified Copernicus Sentinel data"
+    ),
+    RasterLayerDef(
+        id = "topo",
+        titleAr = "خريطة طبوغرافية بخطوط كنتورية (OpenTopoMap)", titleEn = "Topographic map with contours (OpenTopoMap)",
+        noteAr = "خطوط الارتفاع والتلال والوديان: تساعد على فهم موضع الموقع (تل، مجرى قديم، حافة). قرّب الخريطة",
+        noteEn = "Contour lines, hills and valleys: helps judge a site's setting (mound, old channel, ridge). Zoom in",
+        color = Color(0xFF6D4C41),
+        // رابط مباشر بلا مفتاح. OpenTopoMap مخصّصة للاستعمال الخفيف؛ للاستعمال الكثيف انقلها إلى خادمنا (serverKey).
+        tileUrl = "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
+        maxZoom = 17f,
+        attribution = "Map data © OpenStreetMap contributors, SRTM | Map style © OpenTopoMap (CC-BY-SA)"
+    ),
+    RasterLayerDef(
+        id = "geology",
+        titleAr = "الخريطة الجيولوجية (Macrostrat)", titleEn = "Geology map (Macrostrat)",
+        noteAr = "نوع الصخور والتربة تحت الموقع (رسوبي، بركاني…). مفيدة لاختيار أماكن المسح المغناطيسي وتفسير القراءات",
+        noteEn = "Rock and soil type under the site (sedimentary, volcanic…). Useful for choosing survey areas and reading magnetic data",
+        color = Color(0xFF00897B),
+        tileUrl = "https://tiles.macrostrat.org/carto/{z}/{x}/{y}.png",
+        maxZoom = 12f, opacity = 0.7f,
+        attribution = "Geology: Macrostrat (CC BY 4.0)"
     )
 )
 
