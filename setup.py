@@ -6783,6 +6783,7 @@ _MS = "app/src/main/java/io/mycompany/gradiometer/map/MapScreen.kt"
 _map_replace(_MS, 'import org.maplibre.android.maps.Style\n', '''import org.maplibre.android.maps.Style
 import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.HeatmapLayer
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.sources.GeoJsonSource
 import io.mycompany.gradiometer.bluetooth.GradiometerReading
