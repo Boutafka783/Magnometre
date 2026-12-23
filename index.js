@@ -8225,6 +8225,7 @@ app.post('/api/esp32/ai', async (req, res) => {
               'Current code:\n' + code + '\n\nCompiler output:\n' + (logText || '(empty)');
 
         esp32KeepAlive(req, res);
+        if (!(await dailyTrialGate(req, res, 'esp32_ai'))) return;
         const result = await handleChatCore({
             licenseKey: b.licenseKey,
             realKey: b._realLicenseKey,
@@ -8313,6 +8314,71 @@ async function esp32SendJson(req, res, obj) {
     return res.json(obj);
 }
 
+/* ZV-DAILY-TRIAL */
+// Without a license: ONE successful use per device per UTC day of each feature ('appbuilder', 'esp32_compile', 'esp32_ai').
+// A failed request gives the trial back. A real license is not limited. Returns null when rejected (response already
+// sent), otherwise a release() function.
+// Push shown by the app after a successful trial (it reads data.title / data.body).
+function notifyDailyTrial(deviceId, lang, feature) {
+    const names = {
+        appbuilder: ['صنع التطبيقات', 'app building'],
+        esp32_compile: ['ترجمة كود المتحكمات', 'firmware compiling'],
+        esp32_ai: ['برمجة المتحكمات بالذكاء الاصطناعي', 'AI microcontroller coding']
+    };
+    const [ar, en] = names[feature];
+    sendNotification(deviceId, 'daily_trial', {
+        title: 'Zevorix AI',
+        body: lang === 'en' ? `You have one free ${en} trial per day until you activate a license.`
+            : `لديك تجربة مجانية واحدة يومياً في ${ar} إلى أن تفعّل الترخيص.`
+    });
+}
+
+async function dailyTrialGate(req, res, feature) {
+    const b = req.body || {};
+    const noop = async () => {};
+    if (AGENT_UNLIMITED_DEVICES.has(b.deviceId)) return noop;
+    const key = isValidLicenseKey(b._realLicenseKey) ? b._realLicenseKey : b.licenseKey;
+    if (isValidLicenseKey(key)) {
+        try { await peekLicenseCredits(key, b.deviceId); return noop; } catch (_) { /* unknown or foreign key: trial rules */ }
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const ref = db.collection('daily_trials')
+        .doc(require('crypto').createHash('sha256').update(feature + '|' + b.deviceId).digest('hex'));
+    let claimed;
+    try {
+        claimed = await db.runTransaction(async (t) => {
+            const snap = await t.get(ref);
+            if (snap.exists && (snap.data() || {}).day === today) return false;
+            t.set(ref, { day: today, feature });
+            return true;
+        });
+    } catch (e) {
+        console.error('[daily-trial] claim failed:', e.message);
+        res.status(503).json({ error: 'SERVER_ERROR', reason: 'daily_trial' });
+        return null;
+    }
+    if (!claimed) {
+        res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'daily_trial_used', feature,
+            message: b.lang === 'en' ? "Today's free trial is used. Activate a license or come back tomorrow."
+                : 'استعملت تجربتك المجانية لليوم. فعّل ترخيصاً أو عُد غداً.' });
+        return null;
+    }
+    let released = false;
+    const release = async () => {
+        if (released) return;
+        released = true;
+        try { await ref.delete(); } catch (e) { console.error('[daily-trial] release failed:', e.message); }
+    };
+    const json = res.json.bind(res);
+    let notified = false;
+    res.json = (o) => {
+        if (res.statusCode >= 400 || (o && o.error)) release();
+        else if (res.statusCode !== 202 && !notified) { notified = true; notifyDailyTrial(b.deviceId, b.lang, feature); }
+        return json(o);
+    };
+    return release;
+}
+
 async function esp32CompileHandler(req, res) {
     const b = req.body || {};
     const { licenseKey, deviceId } = b;
@@ -8349,6 +8415,7 @@ async function esp32CompileHandler(req, res) {
     let workDir = null;
     let jobId = null;
     try {
+        if (!(await dailyTrialGate(req, res, 'esp32_compile'))) return;
         let charge;
         try {
             charge = await deductCredits(licenseKey, deviceId, ESP32_COST, 'esp32', `${board}: ${code}`.slice(0, 100));
@@ -8616,6 +8683,7 @@ setInterval(appBuilderCleanup, 60_000).unref();
 
 // Refunds the credits of a job exactly once (no-op in free mode: creditJobId is null).
 function appBuilderRefund(job, why) {
+    if (job && job.releaseTrial) job.releaseTrial();   // a failed build does not use up the daily trial
     if (!job || !job.creditJobId || job.refunded) return;
     job.refunded = true;
     failJob(job.creditJobId, why).catch(() => {});
@@ -8673,6 +8741,9 @@ app.post('/api/appbuilder/build', async (req, res) => {
         return res.status(503).json({ error: 'BUILDER_BUSY', retryAfter: 30 });
     }
 
+    const releaseTrial = await dailyTrialGate(req, res, 'appbuilder');
+    if (!releaseTrial) return;
+
     let charge;
     try {
         charge = await deductCredits(licenseKey, deviceId, APPBUILDER_COST, 'appbuilder', `${platform}: ${appName} (${packageName})`.slice(0, 100));
@@ -8696,6 +8767,7 @@ app.post('/api/appbuilder/build', async (req, res) => {
         deviceId,
         ownerKey: licenseKey,
         creditJobId,
+        releaseTrial,
         refunded: false
     };
     appBuilderJobs.set(jobId, job);
@@ -9249,10 +9321,15 @@ const agentIpLimiter = new RateLimiter(parseInt(process.env.AGENT_IP_STEPS_PER_D
 const agentTrialRef = (deviceId) => db.collection('agent_trials')
     .doc(require('crypto').createHash('sha256').update(deviceId).digest('hex'));
 
+// Only ACTIVE time is counted: the gap between two agent steps counts when it is short; a longer pause is idle
+// and costs only the fixed minimum of one step.
+const AGENT_IDLE_GAP_MS = 120_000;
+const AGENT_STEP_MIN_MS = 15_000;
+
 function agentTrialView(d, now) {
     let st = d && typeof d === 'object' ? d : null;
-    if (!st || !(now - st.dayStart < 86_400_000)) st = { dayStart: now, firstAt: 0, steps: 0 };
-    const used = st.firstAt ? Math.floor((now - st.firstAt) / 1000) : 0;
+    if (!st || !(now - st.dayStart < 86_400_000)) st = { dayStart: now, usedMs: 0, lastAt: 0, steps: 0 };
+    const used = Math.floor((st.usedMs || 0) / 1000);
     const secondsLeft = Math.max(0, AGENT_FREE_SECONDS - used);
     const stepsLeft = Math.max(0, AGENT_FREE_STEPS_PER_DAY - st.steps);
     return { st, secondsLeft, stepsLeft, allowed: secondsLeft > 0 && stepsLeft > 0 };
@@ -9271,7 +9348,9 @@ async function agentTrialConsume(deviceId) {
         const snap = await t.get(ref);
         const now = Date.now();
         const v = agentTrialView(snap.exists ? snap.data() : null, now);
-        const st = { dayStart: v.st.dayStart, firstAt: v.st.firstAt || now, steps: v.st.steps + 1 };
+        const gap = v.st.lastAt ? now - v.st.lastAt : Infinity;
+        const spent = gap <= AGENT_IDLE_GAP_MS ? Math.max(0, gap) : AGENT_STEP_MIN_MS;
+        const st = { dayStart: v.st.dayStart, usedMs: (v.st.usedMs || 0) + spent, lastAt: now, steps: v.st.steps + 1 };
         t.set(ref, st);
         const w = agentTrialView(st, now);
         return { secondsLeft: w.secondsLeft, stepsLeft: w.stepsLeft };
