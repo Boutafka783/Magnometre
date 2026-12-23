@@ -3215,18 +3215,19 @@ app.post('/api/ai/image', async (req, res) => {
     }
 
     // Free providers first (Agnes, then a Hugging Face Space). Credits are charged only if they all fail.
-    if (!geminiImageRequested && !recraftRequested && freeImageAvailable() && freeImageQuotaTake(deviceId)) {
+    if (!geminiImageRequested && !recraftRequested && freeImageAvailable()) {
+        const trial = await dailyTrialGate(req, res, 'image');   // 5 free pictures per device per day
+        if (!trial) return;
         try {
             await peekLicenseCredits(licenseKey, deviceId);   // same license checks as the paid path, nothing charged
         } catch (e) {
-            freeImageQuotaGiveBack(deviceId);
             if (e.message === 'LICENSE_BOUND_TO_OTHER_DEVICE') return res.status(403).json({ error: 'LICENSE_BOUND' });
             if (e.message === 'INVALID_LICENSE') return res.status(401).json({ error: 'INVALID_LICENSE', reason: 'license_not_found' });
             return res.status(503).json({ error: 'SERVER_ERROR', reason: String(e.message || '').slice(0, 120) });
         }
         const free = await generateImageFree(prompt);
         if (free) return res.json({ image: free.image, mime: free.mime, free: true });
-        freeImageQuotaGiveBack(deviceId);
+        await trial();   // failed: the picture is not counted
     }
     {
         const pay = needPaidImage();
@@ -8315,60 +8316,90 @@ async function esp32SendJson(req, res, obj) {
 }
 
 /* ZV-DAILY-TRIAL */
-// Without a license: ONE successful use per device per UTC day of each feature ('appbuilder', 'esp32_compile', 'esp32_ai').
-// A failed request gives the trial back. A real license is not limited. Returns null when rejected (response already
-// sent), otherwise a release() function.
-// Push shown by the app after a successful trial (it reads data.title / data.body).
+// Free limits without a license. Per device: appbuilder 1 per 7 days, esp32_compile 2 per UTC day, esp32_ai 5 per UTC day.
+// Plus one total per UTC day for ALL free users together, which caps the cost however many users there are.
+// A failed request gives the use back. A real license is not limited.
+const trialEnv = (name, def) => { const n = parseInt(process.env[name] || '', 10); return Number.isInteger(n) && n >= 0 ? n : def; };
+const FREE_LIMITS = {
+    appbuilder:    { user: trialEnv('FREE_APPBUILDER_PER_WEEK', 1),  days: 7, total: trialEnv('FREE_APPBUILDER_TOTAL_PER_DAY', 20),
+        ar: 'صنع التطبيقات', en: 'app builds' },
+    esp32_compile: { user: trialEnv('FREE_COMPILE_PER_DAY', 2),      days: 1, total: trialEnv('FREE_COMPILE_TOTAL_PER_DAY', 60),
+        ar: 'ترجمة كود المتحكمات', en: 'firmware compiles' },
+    esp32_ai:      { user: trialEnv('FREE_ESP32_AI_PER_DAY', 5),     days: 1, total: trialEnv('FREE_ESP32_AI_TOTAL_PER_DAY', 300),
+        ar: 'برمجة المتحكمات بالذكاء الاصطناعي', en: 'AI microcontroller requests' },
+    image:         { user: trialEnv('FREE_IMAGE_PER_DAY', 5),         days: 1, total: trialEnv('FREE_IMAGE_TOTAL_PER_DAY', Number.MAX_SAFE_INTEGER),
+        ar: 'توليد الصور', en: 'images', quiet: true }   // quiet: no push after each picture
+};
+
+// Push shown by the app after a successful free use (it reads data.title / data.body).
 function notifyDailyTrial(deviceId, lang, feature) {
-    const names = {
-        appbuilder: ['صنع التطبيقات', 'app building'],
-        esp32_compile: ['ترجمة كود المتحكمات', 'firmware compiling'],
-        esp32_ai: ['برمجة المتحكمات بالذكاء الاصطناعي', 'AI microcontroller coding']
-    };
-    const [ar, en] = names[feature];
+    const f = FREE_LIMITS[feature];
+    if (f.quiet) return;
     sendNotification(deviceId, 'daily_trial', {
         title: 'Zevorix AI',
-        body: lang === 'en' ? `You have one free ${en} trial per day until you activate a license.`
-            : `لديك تجربة مجانية واحدة يومياً في ${ar} إلى أن تفعّل الترخيص.`
+        body: lang === 'en' ? `Free limit for ${f.en}: ${f.user} per ${f.days === 7 ? 'week' : 'day'} until you activate a license.`
+            : `الحد المجاني في ${f.ar}: ${f.user} ${f.days === 7 ? 'في الأسبوع' : 'في اليوم'} إلى أن تفعّل الترخيص.`
     });
 }
 
+// Returns null when rejected (response already sent), otherwise a release() function; release.free marks a free user.
 async function dailyTrialGate(req, res, feature) {
     const b = req.body || {};
     const noop = async () => {};
     if (AGENT_UNLIMITED_DEVICES.has(b.deviceId)) return noop;
     const key = isValidLicenseKey(b._realLicenseKey) ? b._realLicenseKey : b.licenseKey;
     if (isValidLicenseKey(key)) {
-        try { await peekLicenseCredits(key, b.deviceId); return noop; } catch (_) { /* unknown or foreign key: trial rules */ }
+        try { await peekLicenseCredits(key, b.deviceId); return noop; } catch (_) { /* unknown or foreign key: free rules */ }
     }
-    const today = new Date().toISOString().slice(0, 10);
-    const ref = db.collection('daily_trials')
-        .doc(require('crypto').createHash('sha256').update(feature + '|' + b.deviceId).digest('hex'));
-    let claimed;
+    const f = FREE_LIMITS[feature];
+    const now = Date.now();
+    const day = new Date(now).toISOString().slice(0, 10);
+    const col = db.collection('daily_trials');
+    const userRef = col.doc(require('crypto').createHash('sha256').update(feature + '|' + b.deviceId).digest('hex'));
+    const totalRef = col.doc(`total_${feature}_${day}`);
+    const recent = (t) => f.days === 1 ? new Date(t).toISOString().slice(0, 10) === day : now - t < f.days * 86_400_000;
+    let refused;
     try {
-        claimed = await db.runTransaction(async (t) => {
-            const snap = await t.get(ref);
-            if (snap.exists && (snap.data() || {}).day === today) return false;
-            t.set(ref, { day: today, feature });
-            return true;
+        refused = await db.runTransaction(async (t) => {
+            const u = await t.get(userRef);
+            const g = await t.get(totalRef);
+            const times = ((u.exists && (u.data() || {}).times) || []).filter(recent);
+            const total = (g.exists && (g.data() || {}).n) || 0;
+            if (times.length >= f.user) return 'user';
+            if (total >= f.total) return 'total';
+            t.set(userRef, { times: [...times, now], feature });
+            t.set(totalRef, { n: total + 1, feature, day });
+            return null;
         });
     } catch (e) {
         console.error('[daily-trial] claim failed:', e.message);
         res.status(503).json({ error: 'SERVER_ERROR', reason: 'daily_trial' });
         return null;
     }
-    if (!claimed) {
-        res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'daily_trial_used', feature,
-            message: b.lang === 'en' ? "Today's free trial is used. Activate a license or come back tomorrow."
-                : 'استعملت تجربتك المجانية لليوم. فعّل ترخيصاً أو عُد غداً.' });
+    if (refused) {
+        const en = b.lang === 'en';
+        res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: refused === 'user' ? 'daily_trial_used' : 'daily_quota_full', feature,
+            message: refused === 'user'
+                ? (en ? `You reached the free limit for ${f.en}. Activate a license or come back later.`
+                      : `بلغت الحد المجاني في ${f.ar}. فعّل ترخيصاً أو عُد لاحقاً.`)
+                : (en ? "Today's free quota for everyone is full. Activate a license or come back tomorrow."
+                      : 'امتلأت الحصة المجانية لهذا اليوم. فعّل ترخيصاً أو عُد غداً.') });
         return null;
     }
     let released = false;
     const release = async () => {
         if (released) return;
         released = true;
-        try { await ref.delete(); } catch (e) { console.error('[daily-trial] release failed:', e.message); }
+        try {
+            await db.runTransaction(async (t) => {
+                const u = await t.get(userRef);
+                const g = await t.get(totalRef);
+                if (u.exists) t.set(userRef, { times: ((u.data() || {}).times || []).filter(x => x !== now), feature });
+                if (g.exists) t.set(totalRef, { n: Math.max(0, ((g.data() || {}).n || 0) - 1), feature, day });
+            });
+        } catch (e) { console.error('[daily-trial] release failed:', e.message); }
     };
+    release.free = true;
     const json = res.json.bind(res);
     let notified = false;
     res.json = (o) => {
@@ -8415,7 +8446,11 @@ async function esp32CompileHandler(req, res) {
     let workDir = null;
     let jobId = null;
     try {
-        if (!(await dailyTrialGate(req, res, 'esp32_compile'))) return;
+        const trial = await dailyTrialGate(req, res, 'esp32_compile');
+        if (!trial) return;
+        if (trial.free && ESP32_MAX_PARALLEL > 1 && esp32Running >= ESP32_MAX_PARALLEL) {   // last slot: licensed only
+            return res.status(503).json({ error: 'COMPILER_BUSY', retryAfter: 20 });
+        }
         let charge;
         try {
             charge = await deductCredits(licenseKey, deviceId, ESP32_COST, 'esp32', `${board}: ${code}`.slice(0, 100));
@@ -8743,6 +8778,9 @@ app.post('/api/appbuilder/build', async (req, res) => {
 
     const releaseTrial = await dailyTrialGate(req, res, 'appbuilder');
     if (!releaseTrial) return;
+    if (releaseTrial.free && active >= trialEnv('FREE_APPBUILDER_MAX_ACTIVE', 3)) {   // free builds start only when the builder is quiet
+        return res.status(503).json({ error: 'BUILDER_BUSY', retryAfter: 30 });
+    }
 
     let charge;
     try {
