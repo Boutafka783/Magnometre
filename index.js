@@ -1090,10 +1090,13 @@ async function settleOpenRouterJob({ jobId, licenseKey, provider, model, usage }
         if (!licenseSnap.exists) return { settled: false, reason: 'license_missing' };
         const upfront = Math.max(0, Math.floor(Number(job.cost) || 0));
         const balance = Math.max(0, Math.floor(Number(licenseSnap.data().credits) || 0));
-        const reconciliation = require('./billing_core').reconcilePoints(upfront, bill.points, balance);
+        const { reconcilePoints, accrueCharge } = require('./billing_core');
+        const accrued = accrueCharge(licenseSnap.data().billingCarryUsd, bill.billedCostUsd, CREDIT_USD);
+        const reconciliation = reconcilePoints(upfront, accrued.points, balance);
         const { extraTaken, refund, unpaidPoints, deductedPoints } = reconciliation;
         const netChange = extraTaken - refund;
-        if (netChange) tx.update(licenseRef, { credits: admin.firestore.FieldValue.increment(-netChange) });
+        tx.update(licenseRef, { billingCarryUsd: accrued.carryUsd,
+            ...(netChange ? { credits: admin.firestore.FieldValue.increment(-netChange) } : {}) });
         const status = unpaidPoints > 0 ? 'underfunded' : 'settled';
         const record = {
             userId: userHash, deviceId: job.deviceId || null, licenseHash: userHash, requestId: jobId,
@@ -1101,14 +1104,14 @@ async function settleOpenRouterJob({ jobId, licenseKey, provider, model, usage }
             provider: String(provider || job.provider || 'openrouter').slice(0, 80),
             inputTokens: normalized.inputTokens, outputTokens: normalized.outputTokens,
             actualCostUsd: bill.actualCostUsd, profitUsd: bill.profitUsd, billedCostUsd: bill.billedCostUsd,
-            deductedPoints, expectedPoints: bill.points, upfrontPoints: upfront,
+            deductedPoints, expectedPoints: accrued.points, upfrontPoints: upfront,
             unpaidPoints, status, createdAt: job.createdAt || admin.firestore.FieldValue.serverTimestamp(),
             settledAt: admin.firestore.FieldValue.serverTimestamp(),
         };
         tx.set(ledgerRef, record, { merge: true });
         tx.set(jobRef, { status: 'completed', billingSettled: true, billingStatus: status,
             actualCostUsd: bill.actualCostUsd, profitUsd: bill.profitUsd, billedCostUsd: bill.billedCostUsd,
-            billingExpectedPoints: bill.points, billingDeductedPoints: deductedPoints,
+            billingExpectedPoints: accrued.points, billingDeductedPoints: deductedPoints,
             billingUnpaidPoints: unpaidPoints, usage: { input: normalized.inputTokens, output: normalized.outputTokens },
             provider: record.provider, model: record.model, billingSettledAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
         const inc = (n) => admin.firestore.FieldValue.increment(n);
@@ -1138,7 +1141,7 @@ async function settleOpenRouterJob({ jobId, licenseKey, provider, model, usage }
             profitUsd: inc(bill.profitUsd), billedCostUsd: inc(bill.billedCostUsd), deductedPoints: inc(deductedPoints)
         }, { merge: true });
         return { settled: true, status, actualCostUsd: bill.actualCostUsd, billedCostUsd: bill.billedCostUsd,
-            expectedPoints: bill.points, deductedPoints, unpaidPoints, extraTaken, refund };
+            expectedPoints: accrued.points, deductedPoints, unpaidPoints, extraTaken, refund };
     });
 }
 // Deducts the part of the real cost that the upfront charge did not cover. Never drives the balance below zero.
