@@ -9443,5 +9443,10 @@ _map_replace(_MAP_MAIN, '                        if (tab != 4) {\n',
     '                        if (tab != 4 && !(tab == 7 && io.mycompany.gradiometer.map.MapFull.on)) {\n')
 
 
+# إصلاح البناء: المساعد يستعمل remember في MainActivity
+_map_replace(_MAP_MAIN, 'import androidx.compose.runtime.mutableStateOf\n',
+    'import androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\n')
+
+
 if __name__ == "__main__":
     main()
