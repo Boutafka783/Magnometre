@@ -6835,6 +6835,24 @@ function evaluatePixel(s) {
   return [c[0], c[1], c[2], 1];
 }`;
 
+// Sentinel-1 radar: VV backscatter in dB, averaged over all passes in the period to reduce speckle. Colour = echo strength (not a detection of anything buried).
+const RADAR_EVALSCRIPT = `//VERSION=3
+function setup() { return { input: [{ bands: ["VV", "dataMask"] }], output: { bands: 4 }, mosaicking: "ORBIT" }; }
+function evaluatePixel(samples) {
+  var sum = 0, n = 0;
+  for (var i = 0; i < samples.length; i++) {
+    if (samples[i].dataMask === 1) { sum += samples[i].VV; n++; }
+  }
+  if (n === 0) return [0, 0, 0, 0];
+  var db = 10 * Math.log(Math.max(sum / n, 0.00001)) / Math.LN10;
+  var t = Math.max(0, Math.min(1, (db + 22) / 22));
+  // blue (weak echo) -> green -> yellow -> red (strong echo)
+  var stops = [[0.10, 0.25, 0.65], [0.15, 0.65, 0.30], [0.95, 0.85, 0.20], [0.85, 0.10, 0.10]];
+  var p = t * 3, k = Math.min(2, Math.floor(p)), f = p - k;
+  var a = stops[k], b = stops[k + 1];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, 1];
+}`;
+
 async function getCdseToken() {
     if (cdseToken && Date.now() < cdseToken.expiresAt) return cdseToken.value;
     const r = await fetchWithTimeout(CDSE_TOKEN_URL, {
@@ -6849,7 +6867,7 @@ async function getCdseToken() {
 }
 
 // Registers /api/<key>/session and /api/<key>/tile/... for one Sentinel-2 product.
-function registerS2Layer(key, evalscript) {
+function registerS2Layer(key, evalscript, radar = false) {
     const sessionLimiter = new RateLimiter(20, 60_000, key + '-session');
     const tileLimiter = new RateLimiter(600, 60_000, key + '-tile');
     const cache = new Map();
@@ -6900,7 +6918,11 @@ function registerS2Layer(key, evalscript) {
             const body = {
                 input: {
                     bounds: { bbox: [minx, miny, maxx, maxy], properties: { crs: 'http://www.opengis.net/def/crs/EPSG/0/3857' } },
-                    data: [{
+                    data: [radar ? {
+                        type: 'sentinel-1-grd',
+                        dataFilter: { timeRange: { from: from.toISOString(), to: to.toISOString() }, acquisitionMode: 'IW', polarization: 'DV', resolution: 'HIGH' },
+                        processing: { backCoeff: 'GAMMA0_TERRAIN', orthorectify: true }
+                    } : {
                         type: 'sentinel-2-l2a',
                         dataFilter: { timeRange: { from: from.toISOString(), to: to.toISOString() }, maxCloudCoverage: 40, mosaickingOrder: 'leastCC' }
                     }]
@@ -6938,6 +6960,7 @@ function registerS2Layer(key, evalscript) {
 }
 registerS2Layer('ndvi', NDVI_EVALSCRIPT);
 registerS2Layer('bsi', BSI_EVALSCRIPT);
+registerS2Layer('radar', RADAR_EVALSCRIPT, true);
 console.log(`🌱 Sentinel-2 NDVI + BSI layers: credentials=${CDSE_CLIENT_ID && CDSE_CLIENT_SECRET ? '✓' : '✗ (set CDSE_CLIENT_ID and CDSE_CLIENT_SECRET)'}`);
 
 // ============================================================================

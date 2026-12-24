@@ -8063,6 +8063,15 @@ val MAP_RASTER_LAYERS: List<RasterLayerDef> = listOf(
         attribution = "Contains modified Copernicus Sentinel data"
     ),
     RasterLayerDef(
+        id = "radar",
+        titleAr = "رادار الأقمار الصناعية (Sentinel-1)", titleEn = "Satellite radar (Sentinel-1)",
+        noteAr = "قوة صدى السطح: أزرق ضعيف، ثم أخضر وأصفر، وأحمر قوي. متوسط آخر 3 أشهر. لا يرى القبور ولا ما تحت الأرض. يظهر عند التكبير 10 فأكثر",
+        noteEn = "Surface echo strength: blue weak, then green, yellow, red strong. 3-month average. It does not see graves or underground. Shows at zoom 10+",
+        color = Color(0xFF546E7A),
+        serverKey = "radar", minZoom = 10f, maxZoom = 14f, opacity = 0.75f, aboveId = "sat",
+        attribution = "Contains modified Copernicus Sentinel data"
+    ),
+    RasterLayerDef(
         id = "topo",
         titleAr = "خريطة طبوغرافية بخطوط كنتورية (OpenTopoMap)", titleEn = "Topographic map with contours (OpenTopoMap)",
         noteAr = "خطوط الارتفاع والتلال والوديان: تساعد على فهم موضع الموقع (تل، مجرى قديم، حافة). قرّب الخريطة",
@@ -8642,6 +8651,254 @@ _map_replace(_MS, '        AndroidView(factory', r"""        var query by rememb
             }) { Text(t("بحث", "Go")) }
         }
         AndroidView(factory""")
+
+
+
+# ===== الخريطة: علامات الشذوذ المغناطيسي من قراءات المستخدم =====
+_map_replace(_MS, 'doubleArrayOf(l.latitude, l.longitude, v)\n', 'doubleArrayOf(l.latitude, l.longitude, v, System.currentTimeMillis().toDouble())\n')
+_map_replace(_MS, '.put(it[1]).put(it[2])) }', '.put(it[1]).put(it[2]).put(it.getOrElse(3) { 0.0 })) }')
+_map_replace(_MS, 'doubleArrayOf(p.getDouble(0), p.getDouble(1), p.getDouble(2))', 'doubleArrayOf(p.getDouble(0), p.getDouble(1), p.getDouble(2), p.optDouble(3, 0.0))')
+_map_replace(_MS, '    fun clearSurvey() {', r'''    var hidden by mutableStateOf(prefs.getStringSet("hidden_anomalies", emptySet())!!.toSet()); private set
+    fun hideAnomaly(key: String) {
+        hidden = hidden + key
+        prefs.edit().putStringSet("hidden_anomalies", hidden).apply()
+    }
+
+    fun clearSurvey() {''')
+
+_map_replace(_MS, 'private fun surveyGeoJson(', r'''/** شذوذ = فرق القراءة عن وسيط جيرانها (10 م) مقارنةً بالتشويش المعتاد في المسح كله. */
+private fun anomalyGeoJson(samples: List<DoubleArray>, hidden: Set<String>, ar: Boolean): String {
+    val features = JSONArray()
+    fun done() = JSONObject().put("type", "FeatureCollection").put("features", features).toString()
+    if (samples.size < 20) return done()
+    fun meters(a: DoubleArray, b: DoubleArray): Double {
+        val y = (a[0] - b[0]) * 111_320.0
+        val x = (a[1] - b[1]) * 111_320.0 * kotlin.math.cos(Math.toRadians(a[0]))
+        return kotlin.math.hypot(x, y)
+    }
+    fun median(v: List<Double>) = v.sorted()[v.size / 2]
+    val residual = samples.map { s ->
+        val near = samples.filter { it !== s && meters(s, it) <= 10.0 }.map { it[2] }
+        if (near.size < 5) null else s[2] - median(near)
+    }
+    val known = residual.filterNotNull().map { kotlin.math.abs(it) }
+    if (known.isEmpty()) return done()
+    val noise = maxOf(median(known) * 1.4826, 1e-6)
+    val kept = mutableListOf<DoubleArray>()
+    samples.indices.filter { residual[it] != null }
+        .sortedByDescending { kotlin.math.abs(residual[it]!!) }
+        .forEach { i ->
+            val s = samples[i]
+            val score = kotlin.math.abs(residual[i]!!) / noise
+            if (score < 4.0 || kept.any { meters(s, it) < 4.0 }) return@forEach
+            kept += s
+            val key = "%.5f,%.5f".format(java.util.Locale.US, s[0], s[1])
+            if (key in hidden) return@forEach
+            val color = if (score >= 10) "#d50000" else if (score >= 6) "#ff6d00" else "#ffd600"
+            val time = s.getOrElse(3) { 0.0 }.toLong()
+            val date = if (time > 0) java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(time)) else "-"
+            val info = (if (ar) "شذوذ مغناطيسي\nالقراءة: " else "Magnetic anomaly\nReading: ") +
+                "%.1f".format(java.util.Locale.US, s[2]) + (if (ar) "\nالفرق عن المحيط: " else "\nDifference: ") +
+                "%+.1f".format(java.util.Locale.US, residual[i]!!) + "\n" + date
+            features.put(JSONObject().put("type", "Feature")
+                .put("geometry", JSONObject().put("type", "Point").put("coordinates", JSONArray().put(s[1]).put(s[0])))
+                .put("properties", JSONObject().put("c", color).put("n", info).put("k", key)))
+        }
+    return done()
+}
+
+private fun surveyGeoJson(''')
+
+_map_replace(_MS, '    LaunchedEffect(surveySource, vm.samples) { surveySource?.setGeoJson', '''    var anomalySource by remember { mutableStateOf<GeoJsonSource?>(null) }
+    var pickedKey by remember { mutableStateOf<String?>(null) }
+    val arabic = !AppLanguage.english
+    LaunchedEffect(anomalySource, vm.samples, vm.hidden, arabic) {
+        val list = vm.samples
+        val skip = vm.hidden
+        val json = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { anomalyGeoJson(list, skip, arabic) }
+        anomalySource?.setGeoJson(json)
+    }
+    LaunchedEffect(surveySource, vm.samples) { surveySource?.setGeoJson''')
+
+_map_replace(_MS, '                    surveySource = source\n', '''                    surveySource = source
+                    val marks = GeoJsonSource("anomaly")
+                    style.addSource(marks)
+                    style.addLayer(CircleLayer("anomaly-dots", "anomaly").withProperties(
+                        PropertyFactory.circleColor(Expression.toColor(Expression.get("c"))),
+                        PropertyFactory.circleRadius(11f),
+                        PropertyFactory.circleStrokeColor("#000000"),
+                        PropertyFactory.circleStrokeWidth(2f)
+                    ))
+                    anomalySource = marks
+''')
+_map_replace(_MS, '"arch-dots", "mines-dots", "burial-dots").firstOrNull()', '"anomaly-dots", "arch-dots", "mines-dots", "burial-dots").firstOrNull()')
+_map_replace(_MS, 'if (hit != null) picked = hit.getStringProperty("n") to point\n', 'if (hit != null) { pickedKey = if (hit.hasProperty("k")) hit.getStringProperty("k") else null; picked = hit.getStringProperty("n") to point }\n')
+_map_replace(_MS, 'confirmButton = { TextButton(onClick = { picked = null }) { Text(t("إغلاق", "Close")) } }\n', '''confirmButton = { TextButton(onClick = { picked = null }) { Text(t("إغلاق", "Close")) } },
+            dismissButton = { pickedKey?.let { k -> TextButton(onClick = { vm.hideAnomaly(k); picked = null }) { Text(t("إخفاء العلامة", "Hide mark")) } } }
+''')
+
+
+
+# ===== الخريطة: علامات يصنّفها المستخدم بعد المعاينة (مع ملاحظة وصورة) =====
+_map_replace(_MS, '    fun clearSurvey() {', r'''    var marks by mutableStateOf(loadMarks()); private set
+    fun addMark(type: Int, lat: Double, lon: Double, note: String, photo: String) {
+        saveMarks(marks + JSONObject().put("id", System.currentTimeMillis().toString()).put("type", type)
+            .put("lat", lat).put("lon", lon).put("note", note).put("photo", photo))
+    }
+    fun removeMark(id: String) {
+        marks.firstOrNull { it.getString("id") == id }?.optString("photo")?.takeIf { it.isNotEmpty() }?.let { java.io.File(it).delete() }
+        saveMarks(marks.filter { it.getString("id") != id })
+    }
+    private fun saveMarks(list: List<JSONObject>) {
+        marks = list
+        prefs.edit().putString("user_marks", JSONArray(list).toString()).apply()
+    }
+    private fun loadMarks(): List<JSONObject> = runCatching {
+        val a = JSONArray(prefs.getString("user_marks", "[]"))
+        List(a.length()) { a.getJSONObject(it) }
+    }.getOrDefault(emptyList())
+
+    fun clearSurvey() {''')
+
+_map_replace(_MS, 'private fun surveyGeoJson(', r'''private val MARK_TYPES = listOf(
+    Triple("يحتاج فحصاً", "Needs checking", "#ffffff"),
+    Triple("معلم ظاهر على السطح", "Visible surface feature", "#795548"),
+    Triple("تم فحصه: حديد أو صخر", "Checked: iron or rock", "#9e9e9e"),
+    Triple("قبر أو موقع أثري: لا يُمس ويُبلّغ عنه", "Grave or heritage site: do not disturb, report it", "#000000")
+)
+
+private fun marksGeoJson(marks: List<JSONObject>): String {
+    val features = JSONArray()
+    marks.forEach {
+        features.put(JSONObject().put("type", "Feature")
+            .put("geometry", JSONObject().put("type", "Point").put("coordinates", JSONArray().put(it.getDouble("lon")).put(it.getDouble("lat"))))
+            .put("properties", JSONObject().put("c", MARK_TYPES[it.getInt("type")].third).put("id", it.getString("id"))))
+    }
+    return JSONObject().put("type", "FeatureCollection").put("features", features).toString()
+}
+
+private fun surveyGeoJson(''')
+
+_map_replace(_MS, '    LaunchedEffect(surveySource, vm.samples) { surveySource?.setGeoJson', '''    var markSource by remember { mutableStateOf<GeoJsonSource?>(null) }
+    var pickedMark by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(markSource, vm.marks) { markSource?.setGeoJson(marksGeoJson(vm.marks)) }
+    LaunchedEffect(surveySource, vm.samples) { surveySource?.setGeoJson''')
+
+_map_replace(_MS, '                    anomalySource = marks\n', '''                    anomalySource = marks
+                    val user = GeoJsonSource("user-marks")
+                    style.addSource(user)
+                    style.addLayer(CircleLayer("user-mark-dots", "user-marks").withProperties(
+                        PropertyFactory.circleColor(Expression.toColor(Expression.get("c"))),
+                        PropertyFactory.circleRadius(9f),
+                        PropertyFactory.circleStrokeColor("#e91e63"),
+                        PropertyFactory.circleStrokeWidth(3f)
+                    ))
+                    markSource = user
+''')
+
+_map_replace(_MS, '                m.addOnMapClickListener { point ->\n', '''                m.addOnMapClickListener { point ->
+                    val mine = m.queryRenderedFeatures(m.projection.toScreenLocation(point), "user-mark-dots").firstOrNull()
+                    if (mine != null) { pickedMark = mine.getStringProperty("id"); return@addOnMapClickListener true }
+''')
+
+_map_replace(_MS, '                    KINDS.forEach { (k, _) ->', '''                    var photo by remember(p) { mutableStateOf("") }
+                    val context = LocalContext.current
+                    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                        if (uri != null) runCatching {
+                            val file = java.io.File(context.filesDir, "mark_" + System.currentTimeMillis() + ".jpg")
+                            context.contentResolver.openInputStream(uri)!!.use { src -> file.outputStream().use { src.copyTo(it) } }
+                            photo = file.absolutePath
+                        }
+                    }
+                    TextButton(onClick = { pick.launch("image/*") }) { Text(if (photo.isEmpty()) t("إضافة صورة", "Add photo") else t("أُضيفت الصورة ✓", "Photo added ✓")) }
+                    Text(t("تصنيف المعاينة:", "Inspection mark:"))
+                    MARK_TYPES.forEachIndexed { i, m ->
+                        TextButton(onClick = { vm.addMark(i, p.latitude, p.longitude, note, photo); pressed = null }) { Text(t(m.first, m.second)) }
+                    }
+                    Text(t("نقاط أخرى:", "Other points:"))
+                    KINDS.forEach { (k, _) ->''')
+
+# النافذة صارت أطول: اجعلها قابلة للتمرير
+_map_replace(_MS, '                Column {\n                    Text(t("نُسخت الإحداثيات: "', '                Column(Modifier.verticalScroll(rememberScrollState())) {\n                    Text(t("نُسخت الإحداثيات: "')
+if 'import androidx.compose.foundation.verticalScroll\n' not in FILES[_MS]:
+    _map_replace(_MS, 'import androidx.compose.foundation.layout.*\n', 'import androidx.compose.foundation.layout.*\nimport androidx.compose.foundation.verticalScroll\n')
+
+_map_replace(_MS, '    picked?.let { (title, at) ->\n', '''    vm.marks.firstOrNull { it.getString("id") == pickedMark }?.let { mark ->
+        val type = MARK_TYPES[mark.getInt("type")]
+        val image = remember(pickedMark) {
+            android.graphics.BitmapFactory.decodeFile(mark.optString("photo"), android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 })?.asImageBitmap()
+        }
+        AlertDialog(
+            onDismissRequest = { pickedMark = null },
+            title = { Text(t(type.first, type.second)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("%.6f, %.6f".format(java.util.Locale.US, mark.getDouble("lat"), mark.getDouble("lon")))
+                    if (mark.optString("note").isNotEmpty()) Text(mark.optString("note"))
+                    image?.let { androidx.compose.foundation.Image(it, null, Modifier.fillMaxWidth().heightIn(max = 240.dp)) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { pickedMark = null }) { Text(t("إغلاق", "Close")) } },
+            dismissButton = { TextButton(onClick = { vm.removeMark(mark.getString("id")); pickedMark = null }) { Text(t("حذف", "Delete")) } }
+        )
+    }
+    picked?.let { (title, at) ->
+''')
+_map_replace(_MS, 'import androidx.compose.runtime.*\n', 'import androidx.compose.runtime.*\nimport androidx.compose.ui.graphics.asImageBitmap\n')
+
+
+
+# ===== الخريطة: زر «دليل الألوان» (لائحة تظهر وتختفي) =====
+_map_replace(_MS, '        AndroidView(factory', '''        var legendOpen by remember { mutableStateOf(false) }
+        TextButton(onClick = { legendOpen = !legendOpen }) { Text(t("🎨 دليل الألوان", "🎨 Color guide")) }
+        if (legendOpen) AlertDialog(
+            onDismissRequest = { legendOpen = false },
+            title = { Text(t("دليل الألوان", "Color guide")) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(t("الألوان مؤشرات للمعاينة فقط، ولا تعني وجود دفائن أو قبور.", "Colours are only hints for inspection. They do not mean treasure or graves."))
+                    LegendTitle(t("شذوذ قياساتك (دوائر بحد أسود)", "Your anomalies (black ring)"))
+                    LegendRow("#ffd600", t("ملحوظ", "Noticeable"))
+                    LegendRow("#ff6d00", t("قوي", "Strong"))
+                    LegendRow("#d50000", t("قوي جداً (قد يكون حديداً)", "Very strong (may be iron)"))
+                    LegendTitle(t("نقاط المسح الصغيرة", "Small survey dots"))
+                    LegendRow("#1e88e5", t("أقل من المعتاد", "Below usual"))
+                    LegendRow("#43a047", t("قريب من المعتاد", "Near usual"))
+                    LegendRow("#e53935", t("أعلى من المعتاد", "Above usual"))
+                    LegendTitle(t("رادار Sentinel-1 (قوة صدى السطح)", "Sentinel-1 radar (surface echo)"))
+                    LegendRow("#1a40a6", t("ضعيف: ماء أو أرض ملساء", "Weak: water or smooth ground"))
+                    LegendRow("#26a64d", t("متوسط: تربة ونبات", "Medium: soil, plants"))
+                    LegendRow("#f2d933", t("أقوى: أرض خشنة", "Stronger: rough ground"))
+                    LegendRow("#d91a1a", t("قوي: مبانٍ أو معادن أو صخور", "Strong: buildings, metal, rock"))
+                    LegendTitle(t("علاماتك (حد وردي)", "Your marks (pink ring)"))
+                    MARK_TYPES.forEach { LegendRow(it.third, t(it.first, it.second)) }
+                    LegendTitle(t("أماكن مسجلة في الخرائط", "Places recorded on maps"))
+                    LegendRow("#00e5ff", t("مدافن", "Burials"))
+                    LegendRow("#8e24aa", t("مواقع أثرية", "Archaeological sites"))
+                    LegendRow("#ff8f00", t("مناجم", "Mines"))
+                }
+            },
+            confirmButton = { TextButton(onClick = { legendOpen = false }) { Text(t("إغلاق", "Close")) } }
+        )
+        AndroidView(factory''')
+
+_map_replace(_MS, 'private fun surveyGeoJson(', '''@Composable
+private fun LegendTitle(text: String) {
+    Text(text, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 12.dp, bottom = 4.dp))
+}
+
+@Composable
+private fun LegendRow(hex: String, label: String) {
+    Row(Modifier.padding(vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        androidx.compose.foundation.Canvas(Modifier.size(16.dp)) {
+            drawCircle(androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(hex)))
+            drawCircle(androidx.compose.ui.graphics.Color.Gray, style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+        }
+        Text(label)
+    }
+}
+
+private fun surveyGeoJson(''')
 
 
 if __name__ == "__main__":
