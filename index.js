@@ -6581,6 +6581,36 @@ app.post('/api/gradiometer/help', async (req, res) => {
     return res.status(503).json({ error: 'AI_FAILED' });
 });
 
+// BT_TRIAL_V1 — ساعة بلوتوث مجانية يومياً. اليوم والعدّاد عند الخادم (UTC).
+//   POST /api/trial/usage { deviceId, pkg, ms } -> { remainingMs, expiresAt }
+const BT_TRIAL_MS = 3_600_000;
+const btTrialLimiter = new RateLimiter(20, 60_000, 'bt-trial');
+app.post('/api/trial/usage', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const { deviceId, pkg, ms } = req.body || {};
+    if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg) || !Number.isInteger(ms) || ms < 0) {
+        return res.status(400).json({ error: 'Invalid request' });
+    }
+    if (!btTrialLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+    if (!db) return res.status(503).json({ error: 'DB not ready' });
+    try {
+        const day = new Date().toISOString().slice(0, 10);
+        const ref = db.collection('bt_trials').doc(deviceId);
+        const used = await db.runTransaction(async (tx) => {
+            const d = await tx.get(ref);
+            const before = d.exists && d.data().day === day ? Number(d.data().usedMs) || 0 : 0;
+            const after = Math.min(BT_TRIAL_MS, before + ms);
+            if (ms > 0) tx.set(ref, { day, usedMs: after });
+            return after;
+        });
+        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        return res.json({ remainingMs: BT_TRIAL_MS - used, expiresAt: sub.exists ? Number(sub.data().expiresAt) || 0 : 0 });
+    } catch (e) {
+        console.warn('[bt-trial] failed:', e.message);
+        return res.status(500).json({ error: 'Failed' });
+    }
+});
+
 app.post('/api/nowpayments/create-invoice', async (req, res) => {
     if (!firebaseReady) return res.status(503).json({ error: 'DB not ready' });
     if (!NOWPAYMENTS_API_KEY || !BASE_URL || Object.keys(NOWPAYMENTS_PACKS).length === 0) {
