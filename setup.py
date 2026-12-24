@@ -9096,5 +9096,352 @@ private fun MapsPassCard(pass: MapsPass?, onPay: () -> Unit, onRefresh: () -> Un
 '''
 
 
+# الخريطة: نص مشجع في اشتراك الخرائط + متوسط قراءات GPS عند الوقوف
+_map_replace(_MS, '                    Text(t("السعر السنوي: ", "Yearly price: ")',
+    '                    Text(t("🛰️ خطّط لمسحك من السماء ونفّذه على الأرض!\\n• 🗺️ صور أقمار صناعية لرؤية المنطقة من الأعلى\\n• ⛰️ تضاريس تُظهر التلال والوديان\\n• 🌱 طبقات NDVI وBSI لملاحظة اختلاف النبات والتربة\\n• 📡 صور رادار لسطح الأرض\\n🔓 فعّل اشتراك الخرائط وابدأ استكشافك!",\n'
+    '                        "🛰️ Plan your survey from the sky, carry it out on the ground!\\n• 🗺️ Satellite imagery to see the area from above\\n• ⛰️ Terrain that shows hills and valleys\\n• 🌱 NDVI and BSI layers to spot differences in vegetation and soil\\n• 📡 Radar images of the ground surface\\n🔓 Activate the maps pass and start exploring!"))\n'
+    '                    Text(t("السعر السنوي: ", "Yearly price: ")')
+
+_map_replace(_MS, '    private var listening = false\n', '''    private var listening = false
+
+    // متوسط قراءات GPS أثناء الوقوف (يُصفَّر عند الحركة أو انقطاع الإشارة)
+    private val fixes = ArrayList<Location>()
+    var average by mutableStateOf<Pair<Double, Double>?>(null); private set
+    var averageCount by mutableStateOf(0); private set
+
+    private fun addFix(l: Location) {
+        if (l.provider != LocationManager.GPS_PROVIDER) return
+        val last = fixes.lastOrNull()
+        val mean = average
+        val stale = last != null && l.elapsedRealtimeNanos - last.elapsedRealtimeNanos > 10_000_000_000L
+        val moved = (l.hasSpeed() && l.speed > 0.7f) || (mean != null &&
+            distance(mean.first, mean.second, l.latitude, l.longitude) > maxOf(8f, l.accuracy))
+        if (stale || moved || l.accuracy > 30f) fixes.clear()
+        if (l.accuracy <= 30f) fixes.add(l)
+        if (fixes.size > 30) fixes.removeAt(0)
+        average = if (fixes.isEmpty()) null else fixes.map { it.latitude }.average() to fixes.map { it.longitude }.average()
+        averageCount = fixes.size
+    }
+
+    /** المتوسط إن توفرت 5 قراءات حديثة على الأقل، وإلا الموقع الحالي. */
+    fun bestPosition(l: Location): Pair<Double, Double> {
+        val mean = average
+        val last = fixes.lastOrNull()
+        val fresh = last != null && android.os.SystemClock.elapsedRealtimeNanos() - last.elapsedRealtimeNanos < 10_000_000_000L
+        return if (mean != null && fresh && averageCount >= 5) mean else l.latitude to l.longitude
+    }
+''')
+
+_map_replace(_MS, '            location = l\n', '            location = l\n            addFix(l)\n')
+
+_map_replace(_MS, '            val goal = vm.target\n', '''            if (vm.averageCount >= 5) Text(t("✅ متوسط ", "✅ Average of ") + vm.averageCount + t(" قراءة (يُستخدم عند «حفظ موقعي»)", " readings (used by Save here)"))
+            val goal = vm.target
+''')
+
+_map_replace(_MS, 'here?.let { pressed = LatLng(it.latitude, it.longitude) }',
+    'here?.let { val best = vm.bestPosition(it); pressed = LatLng(best.first, best.second) }')
+
+
+# الخريطة: نقطة البداية وحدود منطقة المسح + حفظ الشذوذ القوي للرجوع إليه
+_map_replace(_MS, '    LaunchedEffect(map, here, vm.points, vm.track, vm.target, vm.trawl.hauls, vm.trawl.follow, vm.found) {\n',
+    '    LaunchedEffect(map, here, vm.points, vm.track, vm.target, vm.trawl.hauls, vm.trawl.follow, vm.found, vm.samples) {\n')
+
+_map_replace(_MS, '        if (vm.track.size > 1) m.addPolyline(', '''        // قراءات المسح محفوظة، فتبقى نقطة البداية وحدود المنطقة بعد إغلاق التطبيق
+        vm.samples.firstOrNull()?.let { first ->
+            m.addMarker(MarkerOptions().position(LatLng(first[0], first[1])).title(t("بداية المسح", "Survey start"))
+                .snippet("%.6f, %.6f".format(java.util.Locale.US, first[0], first[1])))
+            val south = vm.samples.minOf { it[0] }
+            val north = vm.samples.maxOf { it[0] }
+            val west = vm.samples.minOf { it[1] }
+            val east = vm.samples.maxOf { it[1] }
+            if (north > south && east > west) m.addPolyline(PolylineOptions()
+                .add(LatLng(south, west), LatLng(north, west), LatLng(north, east), LatLng(south, east), LatLng(south, west))
+                .color(android.graphics.Color.MAGENTA).width(3f))
+        }
+        if (vm.track.size > 1) m.addPolyline(''')
+
+_map_replace(_MS, 'dismissButton = { pickedKey?.let { k -> TextButton(onClick = { vm.hideAnomaly(k); picked = null }) { Text(t("إخفاء العلامة", "Hide mark")) } } }',
+    'dismissButton = { pickedKey?.let { k -> Row {\n'
+    '                TextButton(onClick = { val c = k.split(","); vm.add("suspect", c[0].toDouble(), c[1].toDouble()); picked = null }) { Text(t("حفظ للرجوع إليها", "Save to return")) }\n'
+    '                TextButton(onClick = { vm.hideAnomaly(k); picked = null }) { Text(t("إخفاء العلامة", "Hide mark")) }\n'
+    '            } } }')
+
+
+# ===== مساعد الشرح: تبويب «المساعد» يسأل الخادم /api/gradiometer/help =====
+FILES["app/src/main/java/io/mycompany/gradiometer/assistant/HelpAssistant.kt"] = r'''package io.mycompany.gradiometer.assistant
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Base64
+import android.view.PixelCopy
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import io.mycompany.gradiometer.billing.BillingConfig
+import io.mycompany.gradiometer.i18n.AppLanguage
+import io.mycompany.gradiometer.net.ServerBases
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+private fun t(ar: String, en: String) = if (AppLanguage.english) en else ar
+
+/** ما تنشره شاشة الخريطة للمساعد: لقطة الخريطة (سطحها لا يظهر في لقطة النافذة) وحالتها. */
+object HelpCapture {
+    var mapShot: (((Bitmap, Int, Int) -> Unit) -> Unit)? = null
+    var mapState: String = ""
+}
+
+private fun findActivity(c: Context): Activity? = when (c) {
+    is Activity -> c
+    is ContextWrapper -> findActivity(c.baseContext)
+    else -> null
+}
+
+/** لقطة لشاشة التطبيق فقط (لا شريط النظام ولا التطبيقات الأخرى). تُستدعى قبل فتح نافذة المساعد. */
+fun captureScreen(context: Context, done: (Bitmap?) -> Unit) {
+    val window = findActivity(context)?.window
+    val view = window?.decorView
+    if (window == null || view == null || view.width <= 0 || view.height <= 0) return done(null)
+    val shot = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+    fun finish() {
+        val top = view.rootWindowInsets?.systemWindowInsetTop ?: 0
+        val cut = if (top in 1 until shot.height) Bitmap.createBitmap(shot, 0, top, shot.width, shot.height - top) else shot
+        val k = minOf(1f, 1200f / maxOf(cut.width, cut.height))
+        done(Bitmap.createScaledBitmap(cut, (cut.width * k).toInt(), (cut.height * k).toInt(), true))
+    }
+    runCatching {
+        PixelCopy.request(window, shot, { result ->
+            val map = HelpCapture.mapShot
+            if (result != PixelCopy.SUCCESS) done(null)
+            else if (map == null) finish()
+            else map { picture, x, y -> Canvas(shot).drawBitmap(picture, x.toFloat(), y.toFloat(), null); finish() }
+        }, Handler(Looper.getMainLooper()))
+    }.onFailure { done(null) }
+}
+
+private fun jpeg(b: Bitmap): String {
+    val out = java.io.ByteArrayOutputStream()
+    b.compress(Bitmap.CompressFormat.JPEG, 70, out)
+    return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+}
+
+private fun send(body: String): Pair<Int, String> {
+    var last = -1 to ""
+    for (base in ServerBases.ALL) {
+        last = runCatching {
+            val c = URL(base + "/api/gradiometer/help").openConnection() as HttpURLConnection
+            try {
+                c.requestMethod = "POST"
+                c.connectTimeout = 15_000
+                c.readTimeout = 90_000
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = c.responseCode
+                val stream = if (code in 200..299) c.inputStream else c.errorStream
+                code to (stream?.bufferedReader()?.use { it.readText() } ?: "")
+            } finally {
+                c.disconnect()
+            }
+        }.getOrDefault(-1 to "")
+        if (last.first in 200..299 || last.first == 429 || last.first == 400) break
+    }
+    return last
+}
+
+@Composable
+fun HelpAssistantDialog(screenshot: Bitmap?, state: String, onClose: () -> Unit) {
+    val ctx0 = LocalContext.current
+    val prefs = remember { ctx0.getSharedPreferences("help_assistant", Context.MODE_PRIVATE) }
+    var attach by remember { mutableStateOf(prefs.getBoolean("see_screen", false)) }
+    var decided by remember { mutableStateOf(prefs.contains("see_screen")) }
+    fun setSee(value: Boolean) {
+        attach = value
+        decided = true
+        prefs.edit().putBoolean("see_screen", value).apply()
+    }
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var chat by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun ask() {
+        val question = input.trim()
+        if (question.isEmpty() || busy) return
+        val history = chat + ("user" to question)
+        chat = history
+        input = ""
+        busy = true
+        error = null
+        scope.launch {
+            val arr = JSONArray()
+            history.takeLast(6).forEach { arr.put(JSONObject().put("role", it.first).put("content", it.second)) }
+            @Suppress("HardwareIds")
+            val id = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+            val body = JSONObject().put("deviceId", id).put("pkg", BillingConfig.PACKAGE_NAME)
+                .put("lang", if (AppLanguage.english) "en" else "ar").put("messages", arr).put("context", state)
+                .apply { if (attach && screenshot != null) put("image", withContext(Dispatchers.Default) { jpeg(screenshot) }) }.toString()
+            val (code, text) = withContext(Dispatchers.IO) { send(body) }
+            val reply = if (code in 200..299) runCatching { JSONObject(text).optString("reply") }.getOrDefault("") else ""
+            if (reply.isNotBlank()) {
+                chat = history + ("assistant" to reply)
+            } else {
+                chat = history.dropLast(1)
+                input = question
+                error = if (code == 429 && "DAILY_LIMIT" in text) t("انتهى حد الأسئلة لهذا اليوم، حاول غداً.", "Daily question limit reached, try tomorrow.")
+                    else if (code == 429) t("انتظر دقيقة ثم أعد المحاولة.", "Wait a minute and try again.")
+                    else t("تعذر الاتصال بالمساعد، حاول لاحقاً.", "Could not reach the assistant, try later.")
+            }
+            busy = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(t("💬 المساعد", "💬 Assistant")) },
+        text = {
+            Column {
+                val scroll = rememberScrollState()
+                LaunchedEffect(chat.size) { scroll.animateScrollTo(scroll.maxValue) }
+                Column(Modifier.weight(1f, fill = false).heightIn(max = 320.dp).verticalScroll(scroll)) {
+                    if (chat.isEmpty()) Text(t("اسألني عن الخرائط أو أي شاشة في التطبيق.", "Ask me about the maps or any screen in the app."))
+                    SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            chat.forEach { (role, msg) -> Text((if (role == "user") "👤 " else "🤖 ") + msg) }
+                        }
+                    }
+                }
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (!decided) {
+                    Text(t("👁 هل تسمح للمساعد برؤية شاشة التطبيق؟ تُرسل صورتها مع أسئلتك إلى مزود الذكاء الاصطناعي، وقد تظهر فيها إحداثياتك.",
+                        "👁 Allow the assistant to see the app screen? A picture of it is sent with your questions to the AI provider and may show your coordinates."),
+                        style = MaterialTheme.typography.bodySmall)
+                    Row {
+                        TextButton(onClick = { setSee(true) }) { Text(t("موافق", "Allow")) }
+                        TextButton(onClick = { setSee(false) }) { Text(t("لا", "No")) }
+                    }
+                } else Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = attach, onCheckedChange = { setSee(it) })
+                    Text(t("👁 المساعد يرى شاشتي", "👁 The assistant sees my screen"), style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedTextField(value = input, onValueChange = { input = it.take(1000) }, modifier = Modifier.fillMaxWidth(),
+                    maxLines = 3, label = { Text(t("سؤالك", "Your question")) })
+            }
+        },
+        confirmButton = { TextButton(onClick = { ask() }, enabled = !busy && input.isNotBlank()) { Text(t("إرسال", "Send")) } },
+        dismissButton = { TextButton(onClick = onClose) { Text(t("إغلاق", "Close")) } }
+    )
+}
+'''
+
+_map_replace(_MAP_MAIN, '                        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {\n',
+    '                        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {\n'
+    '                            Tab(selected = false, onClick = openHelp,\n'
+    '                                text = { Text(if (io.mycompany.gradiometer.i18n.AppLanguage.english) "💬 Help" else "💬 المساعد", fontSize = 12.sp) })\n')
+
+
+# المساعد: لقطة الشاشة وحالة التطبيق، وزر في الفحص النهائي
+_map_replace(_MAP_MAIN, '                        if (tab != 4) {\n', '''                        var helpOpen by remember { mutableStateOf(false) }
+                        var helpShot by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+                        val helpContext = androidx.compose.ui.platform.LocalContext.current
+                        val openHelp: () -> Unit = {
+                            io.mycompany.gradiometer.assistant.captureScreen(helpContext) { helpShot = it; helpOpen = true }
+                        }
+                        if (helpOpen) {
+                            val gps = (helpContext.getSystemService(android.content.Context.LOCATION_SERVICE) as android.location.LocationManager)
+                                .isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)
+                            val state = "screen=" + TAB_TITLES.getOrElse(tab) { "" }.replace("\\n", " ") +
+                                "; device=" + ui.connection.toString().take(60) + "; samplesPerSecond=" + ui.samplesPerSecond +
+                                "; sensorChannels=" + (ui.recent.lastOrNull()?.values?.size ?: 0) + "; phoneGpsOn=" + gps +
+                                (if (tab == 7) "; " + io.mycompany.gradiometer.assistant.HelpCapture.mapState else "")
+                            io.mycompany.gradiometer.assistant.HelpAssistantDialog(helpShot, state) { helpOpen = false; helpShot = null }
+                        }
+                        if (tab != 4) {
+''')
+
+_map_replace(_MAP_MAIN, '                        if (tab < 4) ConnectionStrip(ui.connection, ui.samplesPerSecond)\n                        }\n',
+    '                        if (tab < 4) ConnectionStrip(ui.connection, ui.samplesPerSecond)\n'
+    '                        } else androidx.compose.material3.TextButton(onClick = openHelp) {\n'
+    '                            Text(if (io.mycompany.gradiometer.i18n.AppLanguage.english) "💬 Help" else "💬 المساعد")\n'
+    '                        }\n')
+
+_map_replace(_MS, '    val mapsLocked = pass?.let { it.paid && !it.active } == true\n', '''    val mapsLocked = pass?.let { it.paid && !it.active } == true
+    SideEffect {
+        io.mycompany.gradiometer.assistant.HelpCapture.mapState =
+            "mapLayersOn=" + rasterOn.joinToString(",") + "; mapsLocked=" + mapsLocked +
+            "; gpsAccuracyMeters=" + (vm.location?.accuracy?.toInt() ?: -1) + "; surveyPoints=" + vm.samples.size
+    }
+    DisposableEffect(map) {
+        val m = map
+        if (m != null) io.mycompany.gradiometer.assistant.HelpCapture.mapShot = { done ->
+            m.snapshot { picture ->
+                val at = IntArray(2)
+                mapView.getLocationInWindow(at)
+                done(picture, at[0], at[1])
+            }
+        }
+        onDispose { io.mycompany.gradiometer.assistant.HelpCapture.mapShot = null }
+    }
+''')
+
+
+# المساعد يعرف آخر الشاشات التي تنقّل بينها المستخدم
+_map_replace(_MAP_MAIN, '                        var helpOpen by remember { mutableStateOf(false) }\n',
+    '                        var visited by remember { mutableStateOf(listOf<Int>()) }\n'
+    '                        androidx.compose.runtime.LaunchedEffect(tab) { visited = (visited + tab).takeLast(6) }\n'
+    '                        var helpOpen by remember { mutableStateOf(false) }\n')
+
+_map_replace(_MAP_MAIN, '"; device=" + ui.connection', '"; recentScreens=" + visited.joinToString(" > ") { TAB_TITLES.getOrElse(it) { "" }.substringBefore("\\n") } +\n                                "; device=" + ui.connection')
+
+
+# تكبير صفحة الخريطة: زر يخفي ما فوق الخريطة (والشريط العلوي) وزر الرجوع يعيدها
+_map_replace(_MS, '    Column(modifier.fillMaxSize()) {\n        MapsPassCard(',
+    '    androidx.activity.compose.BackHandler(enabled = MapFull.on) { MapFull.on = false }\n'
+    '    DisposableEffect(Unit) { onDispose { MapFull.on = false } }\n'
+    '    Column(modifier.fillMaxSize()) {\n'
+    '        // يُطوى بدل أن يُحذف حتى لا تضيع حالة الأزرار والبحث\n'
+    '        Column(if (MapFull.on) Modifier.height(0.dp).clipToBounds() else Modifier) {\n'
+    '        MapsPassCard(')
+
+_map_replace(_MS, '        AndroidView(factory = { mapView }, modifier = Modifier.weight(1f).fillMaxWidth())\n',
+    '        }\n'
+    '        AndroidView(factory = { mapView }, modifier = Modifier.weight(1f).fillMaxWidth())\n')
+
+_map_replace(_MS, '            Button(onClick = { here?.let { val best = vm.bestPosition(it);',
+    '            Button(onClick = { MapFull.on = !MapFull.on }) { Text(if (MapFull.on) t("⛶ تصغير", "⛶ Shrink") else t("⛶ تكبير", "⛶ Enlarge")) }\n'
+    '            Button(onClick = { here?.let { val best = vm.bestPosition(it);')
+
+_map_replace(_MS, 'import org.maplibre.android.maps.Style\n', 'import org.maplibre.android.maps.Style\nimport androidx.compose.ui.draw.clipToBounds\n')
+
+FILES[_MS] += '''
+/** هل صفحة الخريطة مكبّرة؟ يقرأها MainActivity لإخفاء الشريط العلوي. */
+object MapFull { var on by mutableStateOf(false) }
+'''
+
+_map_replace(_MAP_MAIN, '                        if (tab != 4) {\n',
+    '                        if (tab != 4 && !(tab == 7 && io.mycompany.gradiometer.map.MapFull.on)) {\n')
+
+
 if __name__ == "__main__":
     main()
