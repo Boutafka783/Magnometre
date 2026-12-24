@@ -6611,6 +6611,61 @@ app.post('/api/trial/usage', async (req, res) => {
     }
 });
 
+// STUDIO_CHANGE_V1 — فرق NDVI/BSI بين فترتين (3 أشهر لكل منهما) لمربع 2 كم. للمشتركين.
+const changeBurst = new RateLimiter(5, 60_000, 'chg-min');
+const changeDaily = new RateLimiter(10, 86_400_000, 'chg-day');
+const changeCache = new Map();
+const CHANGE_EVAL = (metric) => `//VERSION=3
+function setup(){const b=["B02","B04","B08","B11","SCL"];
+ return {input:[{datasource:"a",bands:b},{datasource:"b",bands:b}],output:{bands:4},mosaicking:"ORBIT"};}
+function med(list){const v=[];for(const s of list){if([0,1,3,8,9,10,11].includes(s.SCL))continue;
+ const x=${metric === 'bsi' ? '((s.B11+s.B04)-(s.B08+s.B02))/((s.B11+s.B04)+(s.B08+s.B02))' : '(s.B08-s.B04)/(s.B08+s.B04)'};
+ if(isFinite(x))v.push(x);} v.sort((p,q)=>p-q); return v.length?v[Math.floor(v.length/2)]:null;}
+function evaluatePixel(s){const a=med(s.a),b=med(s.b); if(a===null||b===null)return [0,0,0,0];
+ const d=Math.max(-1,Math.min(1,(b-a)/0.25)), k=Math.abs(d), g=0.85*(1-k);
+ return d<0?[g+k*0.8,g,g,1]:[g,g,g+k*0.8,1];}`;
+app.post('/api/studio/change', async (req, res) => {
+    const { deviceId, lat, lon, from, to, metric } = req.body || {};
+    const month = /^20(1[7-9]|2\d)-(0[1-9]|1[0-2])$/;
+    if (!isValidDeviceId(deviceId) || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 80 || Math.abs(lon) > 180
+        || !month.test(from) || !month.test(to) || from >= to || !['ndvi', 'bsi'].includes(metric)) {
+        return res.status(400).json({ error: 'Invalid request' });
+    }
+    if (!db || !CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET) return res.status(503).json({ error: 'Not configured' });
+    try {
+        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        if (!sub.exists || !(sub.data().expiresAt > Date.now())) return res.status(402).json({ error: 'Pro required' });
+        const key = [lat.toFixed(4), lon.toFixed(4), from, to, metric].join();
+        let png = changeCache.get(key);
+        if (!png) {
+            if (!changeBurst.check(deviceId).allowed || !changeDaily.check(deviceId).allowed) return res.status(429).json({ error: 'Limit reached' });
+            const dLat = 1 / 111.32, dLon = dLat / Math.cos(lat * Math.PI / 180);
+            const period = (m) => {
+                const [y, mo] = m.split('-').map(Number);
+                return { from: new Date(Date.UTC(y, mo - 1, 1)).toISOString(), to: new Date(Date.UTC(y, mo + 2, 1) - 1000).toISOString() };
+            };
+            const source = (id, m) => ({ type: 'sentinel-2-l2a', id, dataFilter: { timeRange: period(m), maxCloudCoverage: 60 } });
+            const r = await fetchWithTimeout('https://sh.dataspace.copernicus.eu/api/v1/process', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + await getCdseToken(), 'Content-Type': 'application/json', Accept: 'image/png' },
+                body: JSON.stringify({
+                    input: { bounds: { bbox: [lon - dLon, lat - dLat, lon + dLon, lat + dLat] }, data: [source('a', from), source('b', to)] },
+                    output: { width: 256, height: 256, responses: [{ identifier: 'default', format: { type: 'image/png' } }] },
+                    evalscript: CHANGE_EVAL(metric),
+                }),
+            }, 60_000);
+            if (!r.ok) throw new Error('process ' + r.status + ' ' + (await r.text()).slice(0, 200));
+            png = Buffer.from(await r.arrayBuffer());
+            changeCache.set(key, png);
+            if (changeCache.size > 100) changeCache.delete(changeCache.keys().next().value);
+        }
+        res.set('Content-Type', 'image/png').send(png);
+    } catch (e) {
+        console.warn('[studio-change]', e.message);
+        res.status(502).json({ error: 'Failed' });
+    }
+});
+
 app.post('/api/nowpayments/create-invoice', async (req, res) => {
     if (!firebaseReady) return res.status(503).json({ error: 'DB not ready' });
     if (!NOWPAYMENTS_API_KEY || !BASE_URL || Object.keys(NOWPAYMENTS_PACKS).length === 0) {
