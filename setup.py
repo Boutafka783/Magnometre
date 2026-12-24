@@ -8933,5 +8933,61 @@ _map_replace(_MS, '    LaunchedEffect(map, rasterOn) {\n', '''    var mapTiler b
 _map_replace(_MS, 'Text("© OpenStreetMap contributors, OpenSeaMap', 'Text((if (mapTiler) "© MapTiler " else "") + "© OpenStreetMap contributors, OpenSeaMap')
 
 
+
+
+# ===== الدفع: الاتصال بالبلوتوث مجاني، والدفع لطبقات الخرائط فقط (اشتراك سنوي) =====
+_STORE = "app/src/main/java/io/mycompany/gradiometer/billing/PurchaseStore.kt"
+_map_replace(_STORE, 'get() = !RemoteConfigManager.isPaymentEnabled.value || prefs.getBoolean(KEY_UNLOCKED, false)', 'get() = true // الاتصال بالجهاز مجاني')
+
+_map_replace(_MS, 'io.mycompany.gradiometer.net.ServerBases.get(link, setOf(200))\n            val tiles', 'io.mycompany.gradiometer.net.ServerBases.get(link, setOf(200, 402))\n            if (code == 402) {\n                rasterOn = rasterOn - d.id\n                mapsPaywall = true\n                continue\n            }\n            val tiles')
+_map_replace(_MS, '    LaunchedEffect(map, rasterOn) {\n', '''    var mapsPaywall by remember { mutableStateOf(false) }
+    val payScope = rememberCoroutineScope()
+    if (mapsPaywall) AlertDialog(
+        onDismissRequest = { mapsPaywall = false },
+        title = { Text(t("اشتراك الخرائط السنوي", "Yearly maps pass")) },
+        text = { Text(t("يفتح صور الأقمار والتضاريس وNDVI وBSI والرادار لمدة سنة. الدفع بالعملات الرقمية، والسعر يظهر في صفحة الدفع. بعد تأكيد الدفع أعد تشغيل الطبقة. هذه الطبقات لا تكشف الدفائن.",
+            "Unlocks satellite, hillshade, NDVI, BSI and radar layers for one year. Crypto payment; the price is shown on the payment page. After confirmation, switch the layer on again. These layers do not detect buried items.")) },
+        confirmButton = { TextButton(onClick = {
+            payScope.launch {
+                val url = createMapsInvoice(ctx)
+                if (url == null) android.widget.Toast.makeText(ctx, t("تعذّر فتح صفحة الدفع", "Could not open the payment page"), android.widget.Toast.LENGTH_LONG).show()
+                else runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+                mapsPaywall = false
+            }
+        }) { Text(t("ادفع الآن", "Pay now")) } },
+        dismissButton = { TextButton(onClick = { mapsPaywall = false }) { Text(t("لاحقاً", "Later")) } }
+    )
+    LaunchedEffect(map, rasterOn) {
+''')
+
+_map_replace(_MS, 'private fun surveyGeoJson(', '''private suspend fun createMapsInvoice(ctx: Context): String? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    val id = android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: return@withContext null
+    val body = JSONObject().put("deviceId", id)
+        .put("packageName", io.mycompany.gradiometer.billing.BillingConfig.PACKAGE_NAME)
+        .put("packId", "maps_year").toString()
+    io.mycompany.gradiometer.net.ServerBases.ALL.firstNotNullOfOrNull { base ->
+        runCatching {
+            val c = java.net.URL(base + "/api/nowpayments/create-invoice").openConnection() as java.net.HttpURLConnection
+            try {
+                c.requestMethod = "POST"
+                c.connectTimeout = 12_000
+                c.readTimeout = 60_000
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write(body.toByteArray()) }
+                if (c.responseCode != 200) null
+                else JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optString("invoice_url").ifBlank { null }
+            } finally { c.disconnect() }
+        }.getOrNull()
+    }
+}
+
+private fun surveyGeoJson(''')
+for _imp in ['import androidx.compose.runtime.*\n', 'import kotlinx.coroutines.launch\n']:
+    pass
+if 'import kotlinx.coroutines.launch\n' not in FILES[_MS]:
+    _map_replace(_MS, 'import androidx.compose.runtime.*\n', 'import androidx.compose.runtime.*\nimport kotlinx.coroutines.launch\n')
+
+
 if __name__ == "__main__":
     main()

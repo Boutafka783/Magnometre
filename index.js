@@ -6427,6 +6427,32 @@ try {
 } catch (_) {}
 const nowLimiter = new RateLimiter(10, 60_000, 'nowpayments');
 
+// Paid map layers: yearly pass. Switch: Firestore config/app { maps_paid: true }. Price: MAPS_PRICE_USD (default 20).
+const MAPS_PACK_ID = 'maps_year';
+NOWPAYMENTS_PACKS[MAPS_PACK_ID] = { usd: Number(process.env.MAPS_PRICE_USD) || 20, credits: 1, packages: GRADIOMETER_PACKAGES };
+let mapsPaid = { value: false, expiresAt: 0 };
+async function isMapsPaid() {
+    if (Date.now() < mapsPaid.expiresAt) return mapsPaid.value;
+    try {
+        const snap = await (gradDb || db).collection('config').doc('app').get();
+        mapsPaid = { value: snap.exists && snap.get('maps_paid') === true, expiresAt: Date.now() + 60_000 };
+    } catch (e) {
+        console.warn('[maps] could not read maps_paid, keeping last value:', e.message);
+        mapsPaid.expiresAt = Date.now() + 10_000;
+    }
+    return mapsPaid.value;
+}
+async function mapsAccessOk(deviceId) {
+    if (!(await isMapsPaid())) return true;
+    try {
+        const d = await db.collection('map_subscriptions').doc(deviceId).get();
+        return d.exists && Number(d.data().expiresAt) > Date.now();
+    } catch (e) {
+        console.warn('[maps] subscription check failed:', e.message);
+        return false;
+    }
+}
+
 console.log(`💳 Payments: Play=[${PLAY_PACKAGES.join(', ')}] ${androidPublisher ? '✓' : '✗'} | NOWPayments=[${NOWPAYMENTS_PACKAGES.join(', ') || 'none'}] ` +
     `key=${NOWPAYMENTS_API_KEY ? '✓' : '✗'} ipn=${NOWPAYMENTS_IPN_SECRETS.length} packs=${Object.keys(NOWPAYMENTS_PACKS).length}`);
 NOWPAYMENTS_PACKAGES.filter(x => PLAY_PACKAGES.includes(x)).forEach(x =>
@@ -6504,6 +6530,14 @@ app.post('/nowpayments/ipn', async (req, res) => {
             if (o.status === 'paid') return;                         // already credited
             if (String(price_currency || '').toLowerCase() !== 'usd' || !(Number(price_amount) + 1e-9 >= o.usd)) {
                 tx.update(orderRef, { status: 'mismatch', paymentId: String(payment_id || '') });
+                return;
+            }
+            if (o.packId === MAPS_PACK_ID) {
+                const subRef = db.collection('map_subscriptions').doc(o.deviceId);
+                const sub = await tx.get(subRef);
+                const from = Math.max(Date.now(), sub.exists ? Number(sub.data().expiresAt) || 0 : 0);
+                tx.set(subRef, { expiresAt: from + 365 * 86_400_000, lastOrderId: order_id }, { merge: true });
+                tx.update(orderRef, { status: 'paid', paymentId: String(payment_id || ''), paidAt: admin.firestore.FieldValue.serverTimestamp() });
                 return;
             }
             // reads first
@@ -6883,7 +6917,7 @@ function registerS2Layer(key, evalscript, radar = false) {
     };
     const configured = () => CDSE_CLIENT_ID && CDSE_CLIENT_SECRET && LICENSE_SECRET;
 
-    app.get(`/api/${key}/session`, (req, res) => {
+    app.get(`/api/${key}/session`, async (req, res) => {
         res.set('Access-Control-Allow-Origin', '*');
         res.set('Cache-Control', 'no-store');
         if (!configured()) return res.status(503).json({ error: 'Layer not configured' });
@@ -6891,6 +6925,7 @@ function registerS2Layer(key, evalscript, radar = false) {
         const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
         if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
         if (!sessionLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+        if (!(await mapsAccessOk(deviceId))) return res.status(402).json({ error: 'Subscription required' });
         const exp = Date.now() + S2_SESSION_TTL_MS;
         const base = `${req.protocol}://${req.get('host')}`;
         return res.json({ tiles: `${base}/api/${key}/tile/{z}/{x}/{y}.png?t=${exp}.${sign(exp)}`, expiresAt: exp });
@@ -7214,6 +7249,7 @@ function registerEsriLayer(key, serviceUrl) {
         if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
         if (!limiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
         if (!esriAccessOk(deviceId)) return res.status(402).json({ error: 'Pro required' });
+        if (!(await mapsAccessOk(deviceId))) return res.status(402).json({ error: 'Subscription required' });
         try {
             const t = await getEsriToken();
             return res.json({ tiles: `${serviceUrl}/tile/{z}/{y}/{x}?token=${encodeURIComponent(t.value)}`, expiresAt: t.expiresAt });
