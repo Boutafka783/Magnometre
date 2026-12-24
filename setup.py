@@ -9448,5 +9448,43 @@ _map_replace(_MAP_MAIN, 'import androidx.compose.runtime.mutableStateOf\n',
     'import androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\n')
 
 
+# طبقات LiDAR/الارتفاع والخريطة القديمة (مجانية، مع كتابة منطقة التغطية في الاسم)
+_ML = next(k for k in FILES if k.endswith("/map/MapLayers.kt"))
+_map_replace(_ML, '        attribution = "Geology: Macrostrat (CC BY 4.0)"\n    )\n)',
+'''        attribution = "Geology: Macrostrat (CC BY 4.0)"
+    ),
+    RasterLayerDef(
+        id = "lidar-us",
+        titleAr = "تظليل LiDAR والارتفاعات: أمريكا — غير مخصصة لشمال أفريقيا", titleEn = "LiDAR/elevation hillshade: USA — not for North Africa",
+        noteAr = "من برنامج USGS 3DEP. الدقة تختلف حسب المنطقة، وليست كلها من LiDAR. تظهر عند التكبير 10 فأكثر",
+        noteEn = "USGS 3DEP. Resolution varies by area and not all of it is LiDAR. Shows at zoom 10+",
+        color = Color(0xFF5D4037),
+        tileUrl = "https://elevation.nationalmap.gov/arcgis/services/3DEPElevation/ImageServer/WMSServer?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=3DEPElevation:Hillshade%20Gray&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png",
+        minZoom = 10f, maxZoom = 17f, opacity = 0.75f, aboveId = "sat",
+        attribution = "USGS 3D Elevation Program"
+    ),
+    RasterLayerDef(
+        id = "lidar-ca",
+        titleAr = "تظليل LiDAR السطحي: كندا — غير مخصصة لشمال أفريقيا", titleEn = "LiDAR surface hillshade: Canada — not for North Africa",
+        noteAr = "نموذج سطح (يشمل الأشجار والمباني)، والتغطية ليست كاملة. تظهر عند التكبير 10 فأكثر",
+        noteEn = "Surface model (includes trees and buildings); coverage is partial. Shows at zoom 10+",
+        color = Color(0xFF795548),
+        tileUrl = "https://datacube.services.geo.ca/ows/elevation?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=hrdsm-hillshade&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png",
+        minZoom = 10f, maxZoom = 17f, opacity = 0.75f, aboveId = "sat",
+        attribution = "Natural Resources Canada (HRDEM)"
+    ),
+    RasterLayerDef(
+        id = "old-na",
+        titleAr = "خريطة تضاريس قديمة 1954: شمال أفريقيا فقط (تجريبية)", titleEn = "Old topographic map 1954: North Africa only (experimental)",
+        noteAr = "خرائط الجيش الأمريكي P502 بمقياس 1:250,000: أسماء قديمة وآبار ومسالك. ليست دقيقة على مستوى الأمتار",
+        noteEn = "US Army Map Service P502, 1:250,000: old names, wells and tracks. Not accurate to metres",
+        color = Color(0xFF8D6E63),
+        tileUrl = "https://swift.cloud.garr.it/swift/v1/series-p502-usa-1954/{z}/{x}/{y}.png",
+        maxZoom = 12f, opacity = 0.85f, aboveId = "sat",
+        attribution = "US Army Map Service P502 (1954), tiles: PAThs project"
+    )
+)''')
+
+
 if __name__ == "__main__":
     main()
