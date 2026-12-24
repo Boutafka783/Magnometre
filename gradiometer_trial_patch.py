@@ -135,3 +135,8 @@ sub(VM, """        io.mycompany.gradiometer.AnalyticsTracker.log("connect_attemp
 sub(os.path.join(P, "pro/ProScreen.kt"), 't("اشتراك Pro السنوي", "Yearly Pro pass")',
     't("اشتراك Pro السنوي (يشمل بلوتوث بلا حدود)", "Yearly Pro pass (unlimited Bluetooth)")')
 print(">> Trial limit applied: 1 hour of Bluetooth per day until licensed.")
+
+# زر الاشتراك يظهر لكل غير مشترك، حتى لو كانت الخرائط مجانية (maps_paid=false)
+sub(os.path.join(P, "pro/ProScreen.kt"),
+    "if (locked == true) {\n                    Button(",
+    "if (locked != null && until <= System.currentTimeMillis()) {\n                    Button(")
