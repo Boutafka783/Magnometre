@@ -8901,5 +8901,37 @@ private fun LegendRow(hex: String, label: String) {
 private fun surveyGeoJson(''')
 
 
+
+# ===== الخريطة: MapTiler للخريطة الأساسية والطبوغرافية (المفتاح في الخادم) =====
+_MLAYERS = "app/src/main/java/io/mycompany/gradiometer/map/MapLayers.kt"
+_map_replace(_MLAYERS, '''        tileUrl = "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",''', '''        serverKey = "maptiler-topo",''')
+_map_replace(_MLAYERS, 'Map data © OpenStreetMap contributors, SRTM | Map style © OpenTopoMap (CC-BY-SA)', '© MapTiler © OpenStreetMap contributors')
+_map_replace(_MLAYERS, 'خطوط كنتورية (OpenTopoMap)', 'خطوط كنتورية (MapTiler)')
+_map_replace(_MLAYERS, 'with contours (OpenTopoMap)', 'with contours (MapTiler)')
+
+_map_replace(_MS, '    LaunchedEffect(map, rasterOn) {\n', '''    var mapTiler by remember { mutableStateOf(false) }
+    LaunchedEffect(map) {
+        val m = map ?: return@LaunchedEffect
+        val link = serverSessionPath(ctx, "maptiler-base")
+        if (link.isEmpty()) return@LaunchedEffect
+        val (code, body) = io.mycompany.gradiometer.net.ServerBases.get(link, setOf(200))
+        val tiles = (if (code == 200 && body != null) runCatching { JSONObject(body).getString("tiles") }.getOrNull() else null)
+            ?: return@LaunchedEffect
+        m.getStyle { style ->
+            if (style.getSource("maptiler-base") == null) {
+                val set = org.maplibre.android.style.sources.TileSet("2.2.0", tiles)
+                set.setMaxZoom(19f)
+                style.addSource(org.maplibre.android.style.sources.RasterSource("maptiler-base", set, 256))
+                style.removeLayer("osm")
+                style.addLayerAt(org.maplibre.android.style.layers.RasterLayer("osm", "maptiler-base"), 0)
+                mapTiler = true
+            }
+        }
+    }
+    LaunchedEffect(map, rasterOn) {
+''')
+_map_replace(_MS, 'Text("© OpenStreetMap contributors, OpenSeaMap', 'Text((if (mapTiler) "© MapTiler " else "") + "© OpenStreetMap contributors, OpenSeaMap')
+
+
 if __name__ == "__main__":
     main()

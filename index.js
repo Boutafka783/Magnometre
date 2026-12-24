@@ -7223,6 +7223,24 @@ function registerEsriLayer(key, serviceUrl) {
         }
     });
 }
+// MapTiler base + topographic maps. Set MAPTILER_KEY (the free plan is non-commercial only).
+const MAPTILER_KEY = (process.env.MAPTILER_KEY || '').trim();
+function registerMapTilerLayer(key, mapId) {
+    const limiter = new RateLimiter(20, 60_000, key + '-session');
+    app.get(`/api/${key}/session`, (req, res) => {
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Cache-Control', 'no-store');
+        if (!MAPTILER_KEY) return res.status(503).json({ error: 'Layer not configured' });
+        const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : '';
+        const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
+        if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
+        if (!limiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+        return res.json({ tiles: `https://api.maptiler.com/maps/${mapId}/256/{z}/{x}/{y}.png?key=${encodeURIComponent(MAPTILER_KEY)}`, expiresAt: Date.now() + 24 * 3600 * 1000 });
+    });
+}
+registerMapTilerLayer('maptiler-base', 'streets-v2');
+registerMapTilerLayer('maptiler-topo', 'topo-v2');
+
 registerEsriLayer('esri-sat', 'https://ibasemaps-api.arcgis.com/arcgis/rest/services/World_Imagery/MapServer');
 registerEsriLayer('esri-hill', 'https://ibasemaps-api.arcgis.com/arcgis/rest/services/Elevation/World_Hillshade/MapServer');
 console.log(`🛰️ Esri imagery + hillshade: credentials=${esriConfigured() ? '✓' : '✗ (set ESRI_CLIENT_ID+ESRI_CLIENT_SECRET or ESRI_API_KEY)'} proOnly=${ESRI_REQUIRE_PRO}`);
