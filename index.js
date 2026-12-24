@@ -6666,6 +6666,50 @@ app.post('/api/studio/change', async (req, res) => {
     }
 });
 
+// STUDIO_DEM_V1 (Gradiometer فقط) — ارتفاعات Copernicus 30م لمربع 6 كم، مرمّزة في PNG: v=(متر+1000)*10
+const demLimiter = new RateLimiter(10, 86_400_000, 'dem-day');
+const demCache = new Map();
+const DEM_EVAL = `//VERSION=3
+function setup(){return {input:["DEM"],output:{bands:3,sampleType:"UINT8"}};}
+function evaluatePixel(s){const v=Math.max(0,Math.round((s.DEM+1000)*10));return [(v>>16)&255,(v>>8)&255,v&255];}`;
+app.post('/api/studio/dem', async (req, res) => {
+    const { deviceId, lat, lon } = req.body || {};
+    if (!isValidDeviceId(deviceId) || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 80 || Math.abs(lon) > 179) {
+        return res.status(400).json({ error: 'Invalid request' });
+    }
+    if (!db || !CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET) return res.status(503).json({ error: 'Not configured' });
+    try {
+        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        if (!sub.exists || !(sub.data().expiresAt > Date.now())) return res.status(402).json({ error: 'Pro required' });
+        const key = lat.toFixed(4) + ',' + lon.toFixed(4);
+        let png = demCache.get(key);
+        if (!png) {
+            if (!demLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Limit reached' });
+            const dLat = 3 / 111.32, dLon = dLat / Math.cos(lat * Math.PI / 180);
+            const r = await fetchWithTimeout('https://sh.dataspace.copernicus.eu/api/v1/process', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + await getCdseToken(), 'Content-Type': 'application/json', Accept: 'image/png' },
+                body: JSON.stringify({
+                    input: {
+                        bounds: { bbox: [lon - dLon, lat - dLat, lon + dLon, lat + dLat] },
+                        data: [{ type: 'dem', dataFilter: { demInstance: 'COPERNICUS_30' }, processing: { upsampling: 'BILINEAR' } }],
+                    },
+                    output: { width: 200, height: 200, responses: [{ identifier: 'default', format: { type: 'image/png' } }] },
+                    evalscript: DEM_EVAL,
+                }),
+            }, 60_000);
+            if (!r.ok) throw new Error('process ' + r.status + ' ' + (await r.text()).slice(0, 200));
+            png = Buffer.from(await r.arrayBuffer());
+            demCache.set(key, png);
+            if (demCache.size > 100) demCache.delete(demCache.keys().next().value);
+        }
+        res.set('Content-Type', 'image/png').send(png);
+    } catch (e) {
+        console.warn('[studio-dem]', e.message);
+        res.status(502).json({ error: 'Failed' });
+    }
+});
+
 app.post('/api/nowpayments/create-invoice', async (req, res) => {
     if (!firebaseReady) return res.status(503).json({ error: 'DB not ready' });
     if (!NOWPAYMENTS_API_KEY || !BASE_URL || Object.keys(NOWPAYMENTS_PACKS).length === 0) {
