@@ -7541,6 +7541,33 @@ app.get('/privacy', (req, res) => {
         '<h2>Children</h2><p>The app is not directed to children under 13.</p></section>'));
 });
 
+// GRAD_PRIVACY_V1 — سياسة خصوصية تطبيق Gradiometer (نسخة APKPure)
+app.get('/gradiometer/privacy', (req, res) => {
+    const mail = SUPPORT_EMAIL ? escHtml(SUPPORT_EMAIL) : '';
+    const list = a => '<ul>' + a.map(x => '<li>' + x + '</li>').join('') + '</ul>';
+    sendLegal(res, legalPage('Gradiometer — سياسة الخصوصية / Privacy Policy',
+        '<h1>Gradiometer — سياسة الخصوصية</h1><p>آخر تحديث: ديسمبر 2026. للتواصل: ' + mail + '</p>' + list([
+            '<b>الموقع (GPS):</b> لعرض موقعك على الخريطة وتسجيل مسارك ونقاطك وقراءات المسح، وتُحفظ على هاتفك. مزوّدو الخرائط (مثل Esri وMapTiler وOpenStreetMap وUSGS) يستقبلون طلبات المنطقة المعروضة وعنوان IP.',
+            '<b>البلوتوث والميكروفون:</b> البلوتوث للاتصال بجهاز القياس، والميكروفون لكاشف المعادن الصوتي داخل الهاتف دون رفع التسجيل.',
+            '<b>معرّف الجهاز:</b> لتفعيل الاشتراك وحساب حدود الاستخدام.',
+            '<b>المساعد الذكي:</b> تُرسل أسئلتك وحالة التطبيق، وصورة الشاشة إن وافقت (قد تظهر فيها إحداثيات)، إلى خادمنا ثم إلى مزوّدي ذكاء اصطناعي (مثل Google وGroq وOpenRouter). يمكنك إيقاف الصورة من نافذة المساعد.',
+            '<b>المجتمع:</b> معرّف حساب مجهول وما تنشره من نصوص وصور، ويُخزن في Firebase وSupabase.',
+            '<b>الدفع:</b> عبر NOWPayments. لا نرى بيانات بطاقتك أو محفظتك الخاصة، ونحفظ حالة الدفع والاشتراك.',
+            '<b>إحصاءات الاستخدام:</b> Firebase Analytics لمعرفة عدد المستخدمين وتحسين التطبيق.',
+            '<b>المشاركة والحذف:</b> لا نبيع بياناتك. لطلب حذفها راسلنا مع معرّف جهازك إن أمكن، وقد نحتفظ بسجلات الدفع اللازمة قانونياً.',
+            'التطبيق غير موجّه للأطفال دون 13 عاماً.']) +
+        '<section class="en" dir="ltr"><h1>Gradiometer — Privacy Policy</h1><p>Last updated: December 2026. Contact: ' + mail + '</p>' + list([
+            '<b>Location (GPS):</b> shows your position and records your track, points and survey readings, stored on your phone. Map providers (such as Esri, MapTiler, OpenStreetMap, USGS) receive requests for the viewed area and your IP address.',
+            '<b>Bluetooth and microphone:</b> Bluetooth connects to the measuring device; the microphone serves the on-phone audio metal detector, and audio is not uploaded.',
+            '<b>Device ID:</b> used to activate subscriptions and apply usage limits.',
+            '<b>AI assistant:</b> your questions, app state and, if you allow it, a screen picture (may show coordinates) go to our server and then to AI providers (such as Google, Groq, OpenRouter). You can turn the picture off in the assistant window.',
+            '<b>Community:</b> an anonymous account ID and the text and photos you post, stored in Firebase and Supabase.',
+            '<b>Payments:</b> handled by NOWPayments. We never see your card details or wallet keys; we keep payment and subscription status.',
+            '<b>Usage statistics:</b> Firebase Analytics, to count users and improve the app.',
+            '<b>Sharing and deletion:</b> we do not sell your data. Email us to request deletion, with your device ID if possible; payment records required by law may be kept.',
+            'The app is not directed to children under 13.']) + '</section>'));
+});
+
 app.get('/delete-data', (req, res) => {
     const n = escHtml(APP_NAME);
     sendLegal(res, legalPage(n + ' — حذف البيانات / Data deletion',
