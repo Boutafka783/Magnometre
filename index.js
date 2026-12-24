@@ -6752,6 +6752,12 @@ app.post('/nowpayments/ipn', async (req, res) => {
     }
 });
 
+// LICENSE_RESTORE_V1
+require('./license_restore')(app, {
+    db: () => db, ready: () => firebaseReady, now: () => Date.now(), RateLimiter, isValidDeviceId, isValidLicenseKey,
+    verifyIdToken: (t) => admin.auth().verifyIdToken(t, true),
+});
+
 // The app polls this after the user returns from the payment page.
 app.post('/api/nowpayments/status', async (req, res) => {
     if (!firebaseReady) return res.status(503).json({ error: 'DB not ready' });
