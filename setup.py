@@ -9515,7 +9515,9 @@ import io.mycompany.gradiometer.billing.BillingConfig
 import io.mycompany.gradiometer.bluetooth.SurveyMeta
 import io.mycompany.gradiometer.bluetooth.SurveyStore
 import io.mycompany.gradiometer.i18n.AppLanguage
+import io.mycompany.gradiometer.map.createMapsInvoice
 import io.mycompany.gradiometer.net.ServerBases
+import kotlinx.coroutines.launch
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -9523,14 +9525,41 @@ import org.json.JSONObject
 
 private fun t(ar: String, en: String) = if (AppLanguage.english) en else ar
 
-private class Grid(val name: String, val v: List<FloatArray>, val info: String)
+private class Grid(val name: String, val v: List<FloatArray>, val info: String, val length: Float, val spacing: Float)
+
+object ProNav { var request by mutableStateOf(false) }
+
+/** هل الميزات المدفوعة مقفلة على هذا الجهاز؟ null إذا تعذر الفحص. */
+suspend fun proLocked(ctx: Context): Boolean? {
+    @Suppress("HardwareIds")
+    val id = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+    val (code, body) = ServerBases.get("/api/maps/status?deviceId=$id&pkg=${BillingConfig.PACKAGE_NAME}", setOf(200))
+    return if (code == 200 && body != null) runCatching { JSONObject(body).let { it.getBoolean("paid") && !it.getBoolean("active") } }.getOrNull() else null
+}
+
+// أقوى خمس نقاط ابتعاداً عن الوسيط، مع موقعها بالمتر داخل شبكة المسح
+private fun anomalies(v: List<FloatArray>, g: Grid): List<String> {
+    val mid = median(v.flatMap { r -> r.filter { it.isFinite() } })
+    val cells = v.indices.flatMap { r -> v[r].indices.filter { v[r][it].isFinite() }.map { r to it } }
+        .sortedByDescending { kotlin.math.abs(v[it.first][it.second] - mid) }
+    val picked = mutableListOf<Pair<Int, Int>>()
+    for (p in cells) {
+        if (picked.none { kotlin.math.abs(it.first - p.first) <= 1 && kotlin.math.abs(it.second - p.second) <= 1 }) picked.add(p)
+        if (picked.size == 5) break
+    }
+    return picked.mapIndexed { i, (r, c) ->
+        val x = if (v[r].size > 1) c * g.length / (v[r].size - 1) else 0f
+        t("%d) الخط %d | على بعد %.1f م من البداية | إزاحة %.1f م | القيمة %.2f", "%d) line %d | %.1f m along | %.1f m across | value %.2f")
+            .format(java.util.Locale.US, i + 1, r + 1, x, r * g.spacing, v[r][c])
+    }
+}
 
 private fun load(m: SurveyMeta): Grid? {
     val s = SurveyStore.load(m.file) ?: return null
     val v = s.s1.mapIndexed { r, row ->
         FloatArray(row.size) { c -> if (m.kind == "gradiometer") row[c] - (s.s2.getOrNull(r)?.getOrNull(c) ?: Float.NaN) else row[c] }
     }
-    return Grid(m.name, v, "${m.kind} | ${s.config.lines} x ${s.config.pointsPerLine} | ${s.config.lineLengthM} m, ${s.config.lineSpacingM} m")
+    return Grid(m.name, v, "${m.kind} | ${s.config.lines} x ${s.config.pointsPerLine} | ${s.config.lineLengthM} m, ${s.config.lineSpacingM} m", s.config.lineLengthM, s.config.lineSpacingM)
 }
 
 private fun median(a: List<Float>) = if (a.isEmpty()) Float.NaN else a.sorted()[a.size / 2]
@@ -9561,7 +9590,7 @@ private fun stats(v: List<FloatArray>): Triple<Float, Float, Float> {
     return if (a.isEmpty()) Triple(0f, 0f, 0f) else Triple(a.minOrNull()!!, a.maxOrNull()!!, a.average().toFloat())
 }
 
-private fun writePdf(ctx: Context, uri: Uri, g: Grid, v: List<FloatArray>) {
+private fun writePdf(ctx: Context, uri: Uri, g: Grid, v: List<FloatArray>, notes: String) {
     val doc = PdfDocument()
     val page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
     val c = page.canvas
@@ -9580,13 +9609,15 @@ private fun writePdf(ctx: Context, uri: Uri, g: Grid, v: List<FloatArray>) {
     line("min %.2f | max %.2f | mean %.2f".format(java.util.Locale.US, lo, hi, mean))
     val cols = v.maxOfOrNull { it.size } ?: 0
     if (cols > 0) {
-        val cell = minOf(515f / cols, 560f / v.size)
+        val cell = minOf(515f / cols, 420f / v.size)
         v.forEachIndexed { r, row -> row.forEachIndexed { i, x ->
             p.color = argb(x, lo, hi)
             c.drawRect(40f + i * cell, y + r * cell, 40f + (i + 1) * cell, y + (r + 1) * cell, p)
         } }
         y += v.size * cell + 24f
     }
+    anomalies(v, g).forEach { line(it, 10f) }
+    notes.chunked(80).take(4).forEach { line(it, 10f) }
     line(t("الأزرق قيمة منخفضة والأحمر قيمة مرتفعة.", "Blue is low, red is high."))
     line(t("الشذوذ تغير مغناطيسي ولا يؤكد وجود جسم مدفون.", "An anomaly is a magnetic change, not proof of a buried object."))
     doc.finishPage(page)
@@ -9617,6 +9648,10 @@ fun ProScreen(modifier: Modifier = Modifier) {
     var stripes by remember { mutableStateOf(false) }
     var spikes by remember { mutableStateOf(false) }
     var smooth by remember { mutableStateOf(false) }
+    var notes by remember { mutableStateOf("") }
+    var price by remember { mutableStateOf(0.0) }
+    var until by remember { mutableStateOf(0L) }
+    val scope = rememberCoroutineScope()
     fun toast(ok: Boolean) = Toast.makeText(ctx, if (ok) t("تم", "Done") else t("تعذر التنفيذ", "Failed"), Toast.LENGTH_SHORT).show()
 
     LaunchedEffect(refresh) {
@@ -9624,6 +9659,7 @@ fun ProScreen(modifier: Modifier = Modifier) {
         @Suppress("HardwareIds")
         val id = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
         val (code, body) = ServerBases.get("/api/maps/status?deviceId=$id&pkg=${BillingConfig.PACKAGE_NAME}", setOf(200))
+        if (code == 200 && body != null) runCatching { JSONObject(body).let { price = it.getDouble("priceUsd"); until = it.getLong("expiresAt") } }
         locked = if (code == 200 && body != null) runCatching { JSONObject(body).let { it.getBoolean("paid") && !it.getBoolean("active") } }.getOrNull() else null
     }
 
@@ -9635,10 +9671,18 @@ fun ProScreen(modifier: Modifier = Modifier) {
     val pdf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         val g = first
         if (uri != null && g != null && view != null) {
-            val ok = runCatching { writePdf(ctx, uri, g, view) }.isSuccess
+            val ok = runCatching { writePdf(ctx, uri, g, view, notes) }.isSuccess
             if (ok && locked == true) prefs.edit().putBoolean("trial_used", true).apply()
             toast(ok)
         }
+    }
+    val csv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null && view != null) toast(runCatching {
+            ctx.contentResolver.openOutputStream(uri)!!.bufferedWriter().use { w ->
+                w.write("line,point,value\n")
+                view.forEachIndexed { r, row -> row.forEachIndexed { c, x -> w.write("${r + 1},${c + 1},${if (x.isFinite()) x.toString() else ""}\n") } }
+            }
+        }.isSuccess)
     }
     val backup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) toast(runCatching {
@@ -9668,9 +9712,29 @@ fun ProScreen(modifier: Modifier = Modifier) {
         if (!open) {
             Text(when {
                 locked == null -> t("تعذر فحص الاشتراك، تأكد من الإنترنت.", "Could not check the subscription.")
-                else -> t("🔒 يُفتح باشتراك الخرائط (من البطاقة أعلى صفحة الخريطة). لديك تقرير PDF تجريبي واحد.", "🔒 Unlocked by the maps pass (card at the top of the map). One free trial PDF report.")
+                else -> t("🔒 يُفتح باشتراك الخرائط (من الزر أدناه). لديك تقرير PDF تجريبي واحد.", "🔒 Unlocked by the Pro pass below. One free trial PDF report.")
             })
-            OutlinedButton(onClick = { refresh++ }) { Text(t("إعادة الفحص", "Check again")) }
+        }
+        // الاشتراك كله يتم من هنا
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(t("اشتراك Pro السنوي", "Yearly Pro pass"), style = MaterialTheme.typography.titleMedium)
+                Text(t("• تقرير PDF بأقوى النقاط وملاحظاتك\n• فلاتر التحليل ومقارنة المسوحات\n• تصدير CSV ونسخ احتياطي\n• خرائط الأقمار والتضاريس المدفوعة\n• النشر في المجتمع\n• 30 سؤالاً يومياً للمساعد",
+                    "• PDF report with strongest points and your notes\n• Analysis filters and survey comparison\n• CSV export and backup\n• Paid satellite and terrain maps\n• Publishing in the community\n• 30 assistant questions a day"))
+                if (locked == true) {
+                    Button(onClick = {
+                        scope.launch {
+                            val url = createMapsInvoice(ctx)
+                            if (url == null) toast(false)
+                            else runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url))) }.onFailure { toast(false) }
+                        }
+                    }) { Text(t("اشترك بالعملات الرقمية: ", "Subscribe with crypto: ") + "$" + price) }
+                } else if (locked == false) {
+                    Text(if (until > System.currentTimeMillis()) t("✅ مفعّل حتى ", "✅ Active until ") + java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(until))
+                        else t("مجاني حالياً", "Free for now"))
+                }
+                OutlinedButton(onClick = { refresh++ }) { Text(t("تحقق من التفعيل", "Check activation")) }
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(enabled = open, onClick = { backup.launch("surveys_backup.zip") }) { Text(t("نسخ احتياطي", "Backup")) }
@@ -9684,6 +9748,9 @@ fun ProScreen(modifier: Modifier = Modifier) {
                 FilterChip(spikes, { spikes = !spikes }, { Text(t("إزالة القفزات", "Despike")) }, enabled = open)
                 FilterChip(smooth, { smooth = !smooth }, { Text(t("تنعيم", "Smooth")) }, enabled = open)
             }
+            if (view != null) anomalies(view, g).forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+            OutlinedTextField(notes, { notes = it.take(300) }, Modifier.fillMaxWidth(), label = { Text(t("ملاحظات التقرير (الموقع، العميل)", "Report notes (site, client)")) })
+            OutlinedButton(enabled = open, onClick = { csv.launch("survey_processed.csv") }) { Text(t("تصدير CSV المعالج", "Export processed CSV")) }
             Button(enabled = open || trial, onClick = { pdf.launch("survey_report.pdf") }) { Text(t("📄 تقرير PDF", "📄 PDF report")) }
         }
         second?.let { g ->
@@ -9706,6 +9773,30 @@ fun ProScreen(modifier: Modifier = Modifier) {
 _map_replace(_MAP_MAIN, '    "الخريطة\\nMap • GPS"\n', '    "الخريطة\\nMap • GPS",\n    "⭐ Pro\\nتقارير وتحليل"\n')
 _map_replace(_MAP_MAIN, '                        when (tab) {\n',
     '                        when (tab) {\n                            8 -> io.mycompany.gradiometer.pro.ProScreen(Modifier.weight(1f))\n')
+
+
+# الدفع كله من صفحة Pro: أزرار الخريطة تفتحها
+_map_replace(_MS, 'MapsPassCard(pass, onPay = { mapsPaywall = true }', 'MapsPassCard(pass, onPay = { io.mycompany.gradiometer.pro.ProNav.request = true }')
+_map_replace(_MS, '                                    mapsPaywall = true\n', '                                    io.mycompany.gradiometer.pro.ProNav.request = true\n')
+_map_replace(_MS, '                mapsPaywall = true\n', '                io.mycompany.gradiometer.pro.ProNav.request = true\n')
+_map_replace(_MS, 'private suspend fun createMapsInvoice', 'internal suspend fun createMapsInvoice')
+_map_replace(_MAP_MAIN, '                        var helpOpen by remember { mutableStateOf(false) }\n',
+    '                        androidx.compose.runtime.LaunchedEffect(io.mycompany.gradiometer.pro.ProNav.request) {\n'
+    '                            if (io.mycompany.gradiometer.pro.ProNav.request) { io.mycompany.gradiometer.pro.ProNav.request = false; tab = 8 }\n'
+    '                        }\n'
+    '                        var helpOpen by remember { mutableStateOf(false) }\n')
+
+
+# النشر في المجتمع ضمن Pro (القراءة والإعجاب والإبلاغ تبقى مجانية)
+_CS = next(k for k in FILES if k.endswith("/community/CommunityScreen.kt"))
+_map_replace(_CS, '    var showForm by rememberSaveable { mutableStateOf(false) }\n',
+    '    var showForm by rememberSaveable { mutableStateOf(false) }\n'
+    '    val proContext = androidx.compose.ui.platform.LocalContext.current\n'
+    '    var postLocked by remember { mutableStateOf(true) }\n'
+    '    LaunchedEffect(Unit) { postLocked = io.mycompany.gradiometer.pro.proLocked(proContext) != false }\n')
+_map_replace(_CS, '        if (showForm) {\n', '        if (showForm && !postLocked) {\n')
+_map_replace(_CS, 'onClick = { if (safety.termsAccepted) showForm = true else showTerms = true },',
+    'onClick = { if (postLocked) io.mycompany.gradiometer.pro.ProNav.request = true else if (safety.termsAccepted) showForm = true else showTerms = true },')
 
 
 if __name__ == "__main__":
