@@ -9486,5 +9486,227 @@ _map_replace(_ML, '        attribution = "Geology: Macrostrat (CC BY 4.0)"\n    
 )''')
 
 
+# ===== قسم Pro المدفوع: تقرير PDF، فلاتر، مقارنة، نسخ احتياطي =====
+FILES["app/src/main/java/io/mycompany/gradiometer/pro/ProScreen.kt"] = r"""@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
+package io.mycompany.gradiometer.pro
+
+import android.content.Context
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
+import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import io.mycompany.gradiometer.billing.BillingConfig
+import io.mycompany.gradiometer.bluetooth.SurveyMeta
+import io.mycompany.gradiometer.bluetooth.SurveyStore
+import io.mycompany.gradiometer.i18n.AppLanguage
+import io.mycompany.gradiometer.net.ServerBases
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import org.json.JSONObject
+
+private fun t(ar: String, en: String) = if (AppLanguage.english) en else ar
+
+private class Grid(val name: String, val v: List<FloatArray>, val info: String)
+
+private fun load(m: SurveyMeta): Grid? {
+    val s = SurveyStore.load(m.file) ?: return null
+    val v = s.s1.mapIndexed { r, row ->
+        FloatArray(row.size) { c -> if (m.kind == "gradiometer") row[c] - (s.s2.getOrNull(r)?.getOrNull(c) ?: Float.NaN) else row[c] }
+    }
+    return Grid(m.name, v, "${m.kind} | ${s.config.lines} x ${s.config.pointsPerLine} | ${s.config.lineLengthM} m, ${s.config.lineSpacingM} m")
+}
+
+private fun median(a: List<Float>) = if (a.isEmpty()) Float.NaN else a.sorted()[a.size / 2]
+
+private fun window(v: List<FloatArray>, f: (List<Float>) -> Float) = v.indices.map { r ->
+    FloatArray(v[r].size) { c ->
+        if (!v[r][c].isFinite()) Float.NaN
+        else f((r - 1..r + 1).flatMap { i -> (c - 1..c + 1).mapNotNull { j -> v.getOrNull(i)?.getOrNull(j)?.takeIf { it.isFinite() } } })
+    }
+}
+
+private fun filtered(v: List<FloatArray>, stripes: Boolean, spikes: Boolean, smooth: Boolean): List<FloatArray> {
+    var out = v
+    if (stripes) out = out.map { row -> val m = median(row.filter { it.isFinite() }); FloatArray(row.size) { row[it] - m } }
+    if (spikes) out = window(out) { median(it) }
+    if (smooth) out = window(out) { it.average().toFloat() }
+    return out
+}
+
+private fun argb(x: Float, lo: Float, hi: Float): Int {
+    if (!x.isFinite()) return android.graphics.Color.LTGRAY
+    val k = if (hi > lo) ((x - lo) / (hi - lo)).coerceIn(0f, 1f) else 0.5f
+    return android.graphics.Color.HSVToColor(floatArrayOf(240f * (1f - k), 0.85f, 0.95f))
+}
+
+private fun stats(v: List<FloatArray>): Triple<Float, Float, Float> {
+    val a = v.flatMap { r -> r.filter { it.isFinite() } }
+    return if (a.isEmpty()) Triple(0f, 0f, 0f) else Triple(a.minOrNull()!!, a.maxOrNull()!!, a.average().toFloat())
+}
+
+private fun writePdf(ctx: Context, uri: Uri, g: Grid, v: List<FloatArray>) {
+    val doc = PdfDocument()
+    val page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+    val c = page.canvas
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    var y = 40f
+    fun line(text: String, size: Float = 12f) {
+        p.color = android.graphics.Color.BLACK
+        p.textSize = size
+        c.drawText(text, 40f, y, p)
+        y += size + 8f
+    }
+    val (lo, hi, mean) = stats(v)
+    line(t("تقرير مسح مغناطيسي", "Magnetic survey report"), 20f)
+    line(g.name)
+    line(g.info)
+    line("min %.2f | max %.2f | mean %.2f".format(java.util.Locale.US, lo, hi, mean))
+    val cols = v.maxOfOrNull { it.size } ?: 0
+    if (cols > 0) {
+        val cell = minOf(515f / cols, 560f / v.size)
+        v.forEachIndexed { r, row -> row.forEachIndexed { i, x ->
+            p.color = argb(x, lo, hi)
+            c.drawRect(40f + i * cell, y + r * cell, 40f + (i + 1) * cell, y + (r + 1) * cell, p)
+        } }
+        y += v.size * cell + 24f
+    }
+    line(t("الأزرق قيمة منخفضة والأحمر قيمة مرتفعة.", "Blue is low, red is high."))
+    line(t("الشذوذ تغير مغناطيسي ولا يؤكد وجود جسم مدفون.", "An anomaly is a magnetic change, not proof of a buried object."))
+    doc.finishPage(page)
+    ctx.contentResolver.openOutputStream(uri)?.use { doc.writeTo(it) }
+    doc.close()
+}
+
+@Composable
+private fun Heat(v: List<FloatArray>) {
+    val (lo, hi, _) = stats(v)
+    val cols = v.maxOfOrNull { it.size } ?: return
+    Canvas(Modifier.fillMaxWidth().height(240.dp)) {
+        val w = size.width / cols
+        val h = size.height / v.size
+        v.forEachIndexed { r, row -> row.forEachIndexed { i, x -> drawRect(Color(argb(x, lo, hi)), Offset(i * w, r * h), Size(w + 1f, h + 1f)) } }
+    }
+}
+
+@Composable
+fun ProScreen(modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("pro", Context.MODE_PRIVATE) }
+    var locked by remember { mutableStateOf<Boolean?>(null) }
+    var refresh by remember { mutableStateOf(0) }
+    var list by remember { mutableStateOf(emptyList<SurveyMeta>()) }
+    var first by remember { mutableStateOf<Grid?>(null) }
+    var second by remember { mutableStateOf<Grid?>(null) }
+    var stripes by remember { mutableStateOf(false) }
+    var spikes by remember { mutableStateOf(false) }
+    var smooth by remember { mutableStateOf(false) }
+    fun toast(ok: Boolean) = Toast.makeText(ctx, if (ok) t("تم", "Done") else t("تعذر التنفيذ", "Failed"), Toast.LENGTH_SHORT).show()
+
+    LaunchedEffect(refresh) {
+        list = SurveyStore.list(ctx, null)
+        @Suppress("HardwareIds")
+        val id = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+        val (code, body) = ServerBases.get("/api/maps/status?deviceId=$id&pkg=${BillingConfig.PACKAGE_NAME}", setOf(200))
+        locked = if (code == 200 && body != null) runCatching { JSONObject(body).let { it.getBoolean("paid") && !it.getBoolean("active") } }.getOrNull() else null
+    }
+
+    val view = first?.let { filtered(it.v, stripes, spikes, smooth) }
+    val other = second?.let { filtered(it.v, stripes, spikes, smooth) }
+    val diff = if (view != null && other != null && view.size == other.size && view.indices.all { view[it].size == other[it].size })
+        view.indices.map { r -> FloatArray(view[r].size) { other[r][it] - view[r][it] } } else null
+
+    val pdf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        val g = first
+        if (uri != null && g != null && view != null) {
+            val ok = runCatching { writePdf(ctx, uri, g, view) }.isSuccess
+            if (ok && locked == true) prefs.edit().putBoolean("trial_used", true).apply()
+            toast(ok)
+        }
+    }
+    val backup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) toast(runCatching {
+            ZipOutputStream(ctx.contentResolver.openOutputStream(uri)!!).use { z ->
+                list.distinctBy { it.file.name }.forEach { z.putNextEntry(ZipEntry(it.file.name)); z.write(it.file.readBytes()); z.closeEntry() }
+            }
+        }.isSuccess)
+    }
+    val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            toast(runCatching {
+                ZipInputStream(ctx.contentResolver.openInputStream(uri)!!).use { z ->
+                    generateSequence { z.nextEntry }.forEach { e ->
+                        val target = java.io.File(SurveyStore.saveDir(ctx), e.name)
+                        if (e.name.matches(Regex("survey_[A-Za-z0-9_]+\\.json")) && !target.exists()) target.writeBytes(z.readBytes())
+                    }
+                }
+            }.isSuccess)
+            refresh++
+        }
+    }
+
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("⭐ Pro", style = MaterialTheme.typography.headlineSmall)
+        val open = locked == false
+        val trial = locked == true && !prefs.getBoolean("trial_used", false)
+        if (!open) {
+            Text(when {
+                locked == null -> t("تعذر فحص الاشتراك، تأكد من الإنترنت.", "Could not check the subscription.")
+                else -> t("🔒 يُفتح باشتراك الخرائط (من البطاقة أعلى صفحة الخريطة). لديك تقرير PDF تجريبي واحد.", "🔒 Unlocked by the maps pass (card at the top of the map). One free trial PDF report.")
+            })
+            OutlinedButton(onClick = { refresh++ }) { Text(t("إعادة الفحص", "Check again")) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = open, onClick = { backup.launch("surveys_backup.zip") }) { Text(t("نسخ احتياطي", "Backup")) }
+            Button(enabled = open, onClick = { restore.launch(arrayOf("application/zip", "application/octet-stream")) }) { Text(t("استرجاع", "Restore")) }
+        }
+        first?.let { g ->
+            Text(g.name, style = MaterialTheme.typography.titleMedium)
+            if (view != null) Heat(view)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(stripes, { stripes = !stripes }, { Text(t("إزالة الخطوط", "Destripe")) }, enabled = open)
+                FilterChip(spikes, { spikes = !spikes }, { Text(t("إزالة القفزات", "Despike")) }, enabled = open)
+                FilterChip(smooth, { smooth = !smooth }, { Text(t("تنعيم", "Smooth")) }, enabled = open)
+            }
+            Button(enabled = open || trial, onClick = { pdf.launch("survey_report.pdf") }) { Text(t("📄 تقرير PDF", "📄 PDF report")) }
+        }
+        second?.let { g ->
+            Text(t("الفرق مع: ", "Difference with: ") + g.name)
+            if (diff != null) Heat(diff) else Text(t("المقارنة تتطلب مسحين بنفس عدد الخطوط والنقاط.", "Both surveys need the same grid size."))
+        }
+        Text(t("المسوحات المحفوظة", "Saved surveys"), style = MaterialTheme.typography.titleMedium)
+        if (list.isEmpty()) Text(t("لا يوجد مسح محفوظ بعد. احفظ مسحاً من شاشة الجراديومتر أو الماغنومتر.", "No saved surveys yet."))
+        list.forEach { m ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(m.name, Modifier.weight(1f))
+                TextButton(onClick = { first = load(m); second = null }) { Text(t("فتح", "Open")) }
+                TextButton(enabled = open && first != null, onClick = { second = load(m) }) { Text(t("قارن", "Compare")) }
+            }
+        }
+    }
+}
+"""
+
+_map_replace(_MAP_MAIN, '    "الخريطة\\nMap • GPS"\n', '    "الخريطة\\nMap • GPS",\n    "⭐ Pro\\nتقارير وتحليل"\n')
+_map_replace(_MAP_MAIN, '                        when (tab) {\n',
+    '                        when (tab) {\n                            8 -> io.mycompany.gradiometer.pro.ProScreen(Modifier.weight(1f))\n')
+
+
 if __name__ == "__main__":
     main()
