@@ -6643,7 +6643,7 @@ app.post('/api/nowpayments/create-invoice', async (req, res) => {
             headers: { 'x-api-key': NOWPAYMENTS_API_KEY, 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 price_amount: pack.usd, price_currency: 'usd',
-                order_id: orderId, order_description: `${pack.credits} credits`,
+                order_id: orderId, order_description: packId === MAPS_PACK_ID ? 'Yearly Pro pass' : `${pack.credits} credits`,
                 ipn_callback_url: `${BASE_URL}/nowpayments/ipn`
             })
         }, 30_000);
