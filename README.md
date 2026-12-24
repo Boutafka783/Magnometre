@@ -1,67 +1,114 @@
 # Gradiometer
 
-Android / Kotlin / Jetpack Compose app for ESP32 Bluetooth Classic (SPP) magnetic-gradient measurements, 2D/3D scan maps and community circuits.
+تطبيق Android مبني باستخدام Kotlin وJetpack Compose للاتصال بأجهزة القياس عبر Bluetooth، وإجراء المسح المغناطيسي وعرض الخرائط والنتائج، إضافة إلى مجتمع الدوائر.
 
-## Requirements
-- Android Studio with Android SDK 36
-- JDK 17; Gradle 8.13; Android Gradle Plugin 8.13.2
-- A Firebase project dedicated to Gradiometer (never reuse Zevorix Firebase config)
-- Google Play Console one-time INAPP product `unlock_connection`
-- Firebase CLI: `npm install -g firebase-tools`
+> اسم حزمة Android المعتمد في هذا المشروع هو `io.mycompany.gradiometer`. لا تستخدم `com.example.gradiometer` عند إعداد Firebase أو Google Play.
 
-## Firebase setup
-1. Create a separate Firebase project and Android app package `com.example.gradiometer`.
-2. Enable Anonymous Authentication, Firestore and Storage.
-3. Download the Gradiometer project's `google-services.json` into `app/`. Do not copy Zevorix credentials.
-4. In Firebase Console, create a Web App in the same Gradiometer project and copy its public web configuration into `account-deletion.html` and `public/account-deletion.html` (the web config is public; never put service-account keys in the page).
-5. Enable Email/Password Authentication if you want direct web deletion for accounts linked to email/password. Anonymous-only accounts must use the in-app delete button or contact the support address on the deletion page.
-6. Set the custom admin claim `admin: true` only for trusted moderator accounts using a protected Admin SDK process.
+## 1. متطلبات التطوير
 
-## Deploy Cloud Functions and security rules
-Run these commands from the project root. Select the Gradiometer Firebase project explicitly; never select Zevorix:
+- Android Studio مع Android SDK 36.
+- JDK 17.
+- Gradle 8.13.
+- Android Gradle Plugin 8.13.2.
+- Python 3 لتشغيل مولّد المشروع `setup.py`.
+
+## 2. إنشاء مشروع Android
+
+من مجلد المستودع الذي يحتوي على `setup.py`:
 
 ```bash
-firebase login
-firebase projects:list
-firebase use --add                 # choose the Gradiometer project and name the alias gradiometer
-firebase use gradiometer
-cd functions
-npm install
-cd ..
-firebase deploy --only functions,firestore:rules,storage
+python3 setup.py .
 ```
 
-The callable Functions are `deleteMyAccount`, `reportCircuit`, and `reviewCircuitReport`. The server-side report function repeats the same banned-phrase filter as the Android `ContentFilter` before accepting a report, prevents duplicate reports, counts unique reports, and hides a post at three reports. Admin review requires the Firebase Auth custom claim `admin: true`.
-
-## Publish account deletion page (required for the Play Console web deletion URL)
-1. Replace `REPLACE_WITH_SUPPORT_EMAIL` in `account-deletion.html` and `public/account-deletion.html` with a monitored support address.
-2. Replace the Firebase Web App placeholders in `public/account-deletion.html` with the Web App configuration from the **Gradiometer** Firebase project.
-3. Publish the site with Firebase Hosting:
+ينشئ السكربت ملفات مشروع Gradiometer داخل المجلد الحالي. إذا أردت الإنشاء في مجلد منفصل، مرّر مساره بدلاً من النقطة:
 
 ```bash
-firebase deploy --only hosting
+python3 setup.py ./Gradiometer
 ```
 
-4. The deletion page URL is `https://<YOUR_GRADIOMETER_PROJECT_ID>.web.app/account-deletion.html` (or your configured custom domain). Open it in a private browser and test the complete deletion flow with a test account before publishing this URL in Google Play Console under the account deletion URL field.
-5. Also publish `privacy-policy.html` and enter its HTTPS URL in Play Console. Keep the support email active. Web self-service currently requires an email/password-linked account; anonymous accounts can delete from inside the Android app or request assistance using the page's support email.
+بعد التوليد، افتح مجلد المشروع الناتج في Android Studio وانتظر اكتمال Gradle Sync.
 
-The in-app **Delete my account** button calls `AccountDeletion.deleteCurrentAccount()`, which invokes the authenticated `deleteMyAccount` callable. The callable removes the user's Firestore profile, authored circuit posts, the user's `circuit_images/<uid>/` Storage files, and Firebase Authentication account.
+## 3. إعداد Firebase للتطبيق
 
-## Google Play Billing
-Create a one-time, non-consumable in-app product with exact ID `unlock_connection`. Add tester accounts and install from an internal testing track. The app queries owned purchases at startup and acknowledges completed purchases; pending purchases do not unlock. Do not create this product as a subscription or consumable.
+1. أنشئ Firebase Project مستقلاً خاصاً بـ Gradiometer. لا تستخدم إعدادات Firebase الخاصة بتطبيق Zevorix.
+2. أضف تطبيق Android بمعرّف الحزمة `io.mycompany.gradiometer`.
+3. فعّل طرق Firebase والخدمات التي يستخدمها إصدار التطبيق، ومنها Anonymous Authentication وFirestore وStorage عند الحاجة.
+4. نزّل `google-services.json` الخاص بمشروع Gradiometer وضعه في `app/google-services.json` بعد توليد مشروع Android.
+5. لا ترفع ملف `google-services.json` أو مفاتيح الخدمة الخاصة إلى مستودع عام.
 
-## Release signing
-Set `KEYSTORE_FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` in the build environment. Release builds intentionally do not fall back to debug signing. GitHub Actions additionally requires secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`, and `GOOGLE_SERVICES_JSON` (base64-encoded JSON).
+في GitHub Actions، يتوقع Workflow وجود السر `GOOGLE_SERVICES_JSON`. يقبل محتواه JSON خاماً أو نسخة Base64 من JSON صالح.
 
-## Privacy / Data safety
-See `privacy-policy.html` and `DATA_SAFETY_CHECKLIST.md`. These are templates: verify actual SDK data collection, replace all placeholders, host the policy, and make the Play Console declaration match production behavior.
+## 4. الخادم وملفات Firebase الخلفية
 
-## Store assets
-Run `python scripts/generate_store_assets.py` after installing Pillow. The icon and feature graphic are temporary placeholders, not final branding. Add real screenshots following Play Console's current dimensions and device requirements.
+يوجد في هذا الأرشيف ملف `index.js` لخادم Node.js. لكن الأرشيف الحالي لا يتضمن `package.json` أو مجلد `functions/` أو ملفات قواعد Firestore وStorage؛ لذلك لا تعتبر أوامر نشر Cloud Functions أو قواعد Firebase جاهزة للتنفيذ من هذه النسخة.
 
-## Build
+قبل نشر الخادم، يجب توفير ملف إدارة الحزم وإصدارات الاعتماديات وطريقة التشغيل المناسبة، ثم ضبط متغيرات البيئة ومشروع Firebase الصحيح. لا تنشر `index.js` قبل مراجعة إعداداته وأسراره ونقاط API.
+
+## 5. حذف الحساب وسياسة الخصوصية
+
+يتضمن الأرشيف الحالي صفحة `public/privacy-policy.html` فقط. لا يتضمن صفحة `account-deletion.html` ولا نسخة مكتملة من صفحة حذف الحساب في `public/`، ولذلك لا توجد في هذه النسخة حالياً صفحة ويب جاهزة لإدخال رابط حذف الحساب في Google Play Console.
+
+قبل الإطلاق:
+
+- أنشئ صفحة حذف حساب عامة على HTTPS تشرح خطوات طلب الحذف بوضوح.
+- اربط الصفحة بآلية حذف خادمية آمنة تتحقق من ملكية الحساب؛ لا تعتمد على UID وحده كإثبات ملكية.
+- اختبر حذف الحساب والبيانات المرتبطة به، بما فيها المنشورات والصور، بحسابات اختبار.
+- حدّث بيانات التواصل في سياسة الخصوصية، وراجعها لتطابق سلوك التطبيق الفعلي.
+- انشر صفحة سياسة الخصوصية وصفحة حذف الحساب، ثم أدخل رابط كل منهما في الحقل الصحيح داخل Play Console.
+
+لا تضع مفاتيح Admin SDK أو مفاتيح الخدمة السرية في صفحات الويب.
+
+## 6. Google Play Billing
+
+معرّف المنتج المعرّف في تعليمات المشروع هو `unlock_connection`. عند إعداد Google Play Console، يجب أن يكون المنتج مطابقاً لنوع الشراء الذي ينفذه التطبيق (شراء لمرة واحدة وغير استهلاكي إذا كان الغرض فتح الميزة بصورة دائمة).
+
+اختبر الشراء والاستعادة والحالات المعلّقة والإلغاء من مسار اختبار داخلي قبل النشر. لا تعتبر وجود معرّف المنتج وحده دليلاً على اكتمال إعداد الفوترة أو اختبارها.
+
+## 7. بناء APK وAAB عبر GitHub Actions
+
+يستخدم Workflow الموجود في `.github/workflows/Build.yml` Python 3.12 وJDK 17 وAndroid SDK 36 وGradle 8.13. كما يشغّل `setup.py` ثم إصلاح تنسيق النصوص والـ patches الموجودة في المستودع، وبعدها يحاول إنشاء APK وAAB موقّعين.
+
+أضف الأسرار التالية إلى إعدادات GitHub Actions:
+
+- `GOOGLE_SERVICES_JSON`: ملف إعداد Firebase الخاص بحزمة `io.mycompany.gradiometer`، بصيغة JSON أو Base64.
+- `KEYSTORE_BASE64`: ملف keystore بصيغة Base64.
+- `KEYSTORE_PASSWORD`: كلمة مرور keystore.
+- `KEY_ALIAS`: اسم المفتاح داخل keystore.
+- `KEY_PASSWORD`: كلمة مرور المفتاح.
+
+**تنبيه قبل الاعتماد على بناء Release:** خطوة Workflow الحالية تفك `KEYSTORE_BASE64` إلى `app/release.jks`، بينما تمرر إلى Gradle قيمة `KEYSTORE_FILE=release.jks`. يجب التأكد من أن مسار keystore الذي يقرأه Gradle يطابق مكان الملف فعلياً، وإلا قد يفشل التوقيع. كما أن خطوة فك الترميز لا تتحقق حالياً من أن السر موجود أو أن الملف الناتج keystore صالح.
+
+بعد نجاح Workflow، راجع سجلات البناء وتأكد من وجود الملفين:
+
+- `app/build/outputs/apk/release/`
+- `app/build/outputs/bundle/release/`
+
+وجود الملفات لا يكفي وحده؛ تحقّق من توقيع APK وAAB قبل رفعهما إلى Play Console.
+
+## 8. بناء محلي
+
+بعد إعداد Android SDK وملف `app/google-services.json`، يمكن تشغيل:
+
 ```bash
 gradle testDebugUnitTest
+gradle assembleRelease
 gradle bundleRelease
 ```
-A release bundle requires all four signing environment variables and the Gradiometer `google-services.json`.
+
+يتطلب بناء Release إعداد متغيرات التوقيع الأربعة `KEYSTORE_FILE` و`KEYSTORE_PASSWORD` و`KEY_ALIAS` و`KEY_PASSWORD`، مع التأكد من أن مسار ملف keystore صحيح.
+
+## 9. الترجمة والتحقق منها
+
+بعد توليد المشروع، شغّل مدقق موارد الترجمة:
+
+```bash
+python3 scripts/validate_i18n.py
+```
+
+يتحقق السكربت من ثبات مفاتيح `StringResourceMap` ومن تطابق أسماء الموارد بين ملفات الإنجليزية والعربية. يجب استخدام موارد Android المنسّقة للنصوص الديناميكية، وعدم وضع مفاتيح ديناميكية في `StringResourceMap`.
+
+## 10. أصول المتجر والخصوصية
+
+راجع `public/privacy-policy.html` وحدّث بيانات التواصل وأي وصف لا يطابق سلوك التطبيق الفعلي. كما يجب مراجعة إفصاحات Data safety في Play Console وفق البيانات والأذونات ومكتبات SDK المستخدمة فعلياً.
+
+لا تفترض أن صور المتجر أو الرسومات المؤقتة أو صفحة الخصوصية الحالية نهائية أو جاهزة للنشر دون مراجعة.
