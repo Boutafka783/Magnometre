@@ -7505,8 +7505,8 @@ function sendLegal(res, html) {
     res.send(html);
 }
 
-const CONTACT_AR = SUPPORT_EMAIL ? ('للتواصل: <a href="mailto:' + escHtml(SUPPORT_EMAIL) + '">' + escHtml(SUPPORT_EMAIL) + '</a>') : 'للتواصل: عبر صفحة التطبيق في Google Play.';
-const CONTACT_EN = SUPPORT_EMAIL ? ('Contact: <a href="mailto:' + escHtml(SUPPORT_EMAIL) + '">' + escHtml(SUPPORT_EMAIL) + '</a>') : 'Contact: via the app listing on Google Play.';
+const CONTACT_AR = SUPPORT_EMAIL ? ('للتواصل: <a href="mailto:' + escHtml(SUPPORT_EMAIL) + '">' + escHtml(SUPPORT_EMAIL) + '</a>') : 'للتواصل: عبر صفحة تحميل التطبيق.';
+const CONTACT_EN = SUPPORT_EMAIL ? ('Contact: <a href="mailto:' + escHtml(SUPPORT_EMAIL) + '">' + escHtml(SUPPORT_EMAIL) + '</a>') : 'Contact: via the app download page.';
 
 // NOTE: review this text against what the app really does before publishing; adapt it to your legal needs.
 app.get('/privacy', (req, res) => {
@@ -7518,7 +7518,7 @@ app.get('/privacy', (req, res) => {
         '<li><b>محتوى الطلبات:</b> النصوص والصور والصوت التي ترسلها إلى المساعد تُرسَل إلى خوادمنا ثم إلى مزوّدي الذكاء الاصطناعي (Google Gemini وOpenAI وAnthropic حسب المحرك) لتوليد الرد. لا ترسل معلومات حساسة.</li>' +
         '<li><b>الردود مُنشأة بالذكاء الاصطناعي</b> وقد تحتوي أخطاء. يمكنك الإبلاغ عن أي رد من داخل التطبيق.</li>' +
         '<li><b>المعرّفات:</b> معرّف الجهاز ومفتاح الترخيص ورصيد النقاط لربط مشترياتك بجهازك.</li>' +
-        '<li><b>المشتريات:</b> تتم عبر Google Play؛ نحتفظ برمز الشراء ومعرّف المنتج لمنع تكرار منح النقاط ولمكافحة الاحتيال. لا نرى بيانات بطاقتك.</li>' +
+        '<li><b>المشتريات:</b> تتم عبر Google Play أو عبر NOWPayments (عملات رقمية) حسب نسخة التطبيق؛ نحتفظ برقم عملية الشراء أو رمزها ومعرّف المنتج وحالة الدفع لتفعيل مشترياتك ومنع الاحتيال. لا نرى بيانات بطاقتك أو مفاتيح محفظتك.</li>' +
         '<li><b>الوسائط المولَّدة:</b> الفيديو والموسيقى والصور التي تطلب توليدها تُحفظ مرتبطة بمعرّف جهازك لتسليمها لك.</li>' +
         '<li><b>الإشعارات:</b> نستخدم Firebase Cloud Messaging لإعلامك باكتمال المهام.</li>' +
         '<li><b>البلاغات والدوائر المحفوظة:</b> البلاغات التي ترسلها، والدوائر التي تحفظها لمشاركتها بكود.</li></ul>' +
@@ -7531,7 +7531,7 @@ app.get('/privacy', (req, res) => {
         '<li><b>Request content:</b> text, images and audio you send to the assistant are sent to our servers and then to AI providers (Google Gemini, OpenAI, Anthropic, depending on the engine) to produce a reply. Do not send sensitive information.</li>' +
         '<li><b>Replies are AI-generated</b> and may contain mistakes. You can report any reply inside the app.</li>' +
         '<li><b>Identifiers:</b> device ID, license key and credit balance, to tie your purchases to your device.</li>' +
-        '<li><b>Purchases:</b> handled by Google Play; we keep the purchase token and product ID to prevent duplicate credit grants and fraud. We never see your card details.</li>' +
+        '<li><b>Purchases:</b> handled by Google Play or by NOWPayments (cryptocurrency), depending on the app version; we keep the order ID or purchase token, product ID and payment status to activate your purchase and prevent fraud. We never see your card details or wallet keys.</li>' +
         '<li><b>Generated media:</b> videos, music and images you request are stored against your device ID so we can deliver them.</li>' +
         '<li><b>Notifications:</b> Firebase Cloud Messaging tells you when jobs finish.</li>' +
         '<li><b>Reports and saved circuits:</b> reports you submit and circuits you save to share by code.</li></ul>' +
