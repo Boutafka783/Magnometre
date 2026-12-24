@@ -8989,5 +8989,37 @@ if 'import kotlinx.coroutines.launch\n' not in FILES[_MS]:
     _map_replace(_MS, 'import androidx.compose.runtime.*\n', 'import androidx.compose.runtime.*\nimport kotlinx.coroutines.launch\n')
 
 
+# ============================================================
+# الخرائط: تنبيه الاشتراك أعلى قائمة الطبقات + نص نافذة الدفع
+# ============================================================
+_map_replace(_MS, 'Column(Modifier.verticalScroll(rememberScrollState())) {\n                        layer(t("معادن معروفة"',
+    'Column(Modifier.verticalScroll(rememberScrollState())) {\n'
+    '                        Text(t("صور الأقمار والتضاريس (Esri) وNDVI وBSI والرادار مدفوعة وتتطلب اشتراكاً سنوياً. بقية الطبقات مجانية.",\n'
+    '                            "Satellite and hillshade (Esri), NDVI, BSI and radar are paid layers that need a yearly pass. Other layers are free."),\n'
+    '                            style = MaterialTheme.typography.bodyMedium,\n'
+    '                            color = MaterialTheme.colorScheme.primary,\n'
+    '                            modifier = Modifier.padding(bottom = 8.dp))\n'
+    '                        layer(t("معادن معروفة"')
+_map_replace(_MS, 'هذه الطبقات لا تكشف الدفائن.', 'تساعدك على اختيار أماكن المسح برصد آثار سطحية قد تستحق الفحص، ولا ترى ما تحت الأرض.')
+_map_replace(_MS, 'These layers do not detect buried items.', 'They help you choose where to survey by showing surface traces worth checking; they do not see underground.')
+
+
+# رادار بموجات طويلة (L-band) ضمن الطبقات المدفوعة
+_ML = "app/src/main/java/io/mycompany/gradiometer/map/MapLayers.kt"
+_map_replace(_ML, '    RasterLayerDef(\n        id = "topo",',
+    '    RasterLayerDef(\n'
+    '        id = "lband",\n'
+    '        titleAr = "رادار بموجات طويلة (ALOS PALSAR)", titleEn = "Long-wave radar (ALOS PALSAR L-band)",\n'
+    '        noteAr = "صورة عام 2020 بدقة 25 متراً. قد يُظهر في الرمال الجافة جداً مجاري قديمة قريبة من السطح. لا يكشف القبور",\n'
+    '        noteEn = "2020 image, 25 m. In very dry sand it may show old channels near the surface. It does not detect graves",\n'
+    '        color = Color(0xFF6A1B9A),\n'
+    '        serverKey = "lband", maxZoom = 14f, opacity = 0.75f, aboveId = "sat",\n'
+    '        attribution = "ALOS PALSAR © JAXA"\n'
+    '    ),\n'
+    '    RasterLayerDef(\n        id = "topo",')
+_map_replace(_MS, 'وNDVI وBSI والرادار مدفوعة', 'وNDVI وBSI والرادار (بنوعيه) مدفوعة')
+_map_replace(_MS, 'NDVI, BSI and radar are paid', 'NDVI, BSI and both radar layers are paid')
+
+
 if __name__ == "__main__":
     main()

@@ -598,6 +598,35 @@ app.get('/api/admin/stats', async (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
+// OWNER_MAPS_V1 — POST /api/admin/owner-maps  { deviceId }   header "Authorization: Bearer <ADMIN_TOKEN>"
+// Gives this device the paid map layers for 10 years, without payment.
+app.post('/api/admin/owner-maps', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        if (!ADMIN_TOKEN) return res.status(503).json({ ok: false, error: 'ADMIN_TOKEN is not set on the server' });
+        const now = Date.now();
+        const f = adminFails.get(req.ip);
+        if (f && now - f.t < 60000 && f.n >= 10) return res.status(429).json({ ok: false, error: 'too many attempts' });
+        const got = Buffer.from(String(req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
+        const want = Buffer.from(ADMIN_TOKEN);
+        if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+            if (!f || now - f.t >= 60000) adminFails.set(req.ip, { n: 1, t: now }); else f.n++;
+            if (adminFails.size > 2000) adminFails.clear();
+            return res.status(401).json({ ok: false, error: 'unauthorized' });
+        }
+        const deviceId = req.body && req.body.deviceId;
+        if (!isValidDeviceId(deviceId)) return res.status(400).json({ ok: false, error: 'invalid deviceId' });
+        if (!firebaseReady) return res.status(503).json({ ok: false, error: 'Firestore not ready' });
+        const expiresAt = now + 3650 * 86_400_000;
+        await db.collection('map_subscriptions').doc(deviceId).set({ expiresAt, owner: true }, { merge: true });
+        console.log('[admin] owner maps access granted');
+        res.json({ ok: true, expiresAt });
+    } catch (e) {
+        console.warn('[admin] owner-maps failed:', e.message);
+        res.status(500).json({ ok: false });
+    }
+});
+
 // OWNER_LICENSE_V1 — POST /api/admin/owner-license  { deviceId }   header "Authorization: Bearer <ADMIN_TOKEN>"
 // Issues the owner's license: a signed ZEV key bound to this device, with OWNER_CREDITS credits (default 100000).
 // Calling it again from the same device returns the SAME key and tops the balance back up.
@@ -7274,6 +7303,45 @@ function registerMapTilerLayer(key, mapId) {
         return res.json({ tiles: `https://api.maptiler.com/maps/${mapId}/256/{z}/{x}/{y}.png?key=${encodeURIComponent(MAPTILER_KEY)}`, expiresAt: Date.now() + 24 * 3600 * 1000 });
     });
 }
+// L-band radar: ALOS PALSAR annual mosaic (25 m, 2020) rendered by Microsoft Planetary Computer. Data (c) JAXA.
+// JAXA requires advance notice before commercial use. Same paid-maps gate as the other layers.
+const PALSAR_API = 'https://planetarycomputer.microsoft.com/api/data/v1';
+let palsarTiles = { url: '', expiresAt: 0 };
+async function getPalsarTiles() {
+    if (palsarTiles.url && Date.now() < palsarTiles.expiresAt) return palsarTiles.url;
+    const reg = await fetchWithTimeout(`${PALSAR_API}/mosaic/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ collections: ['alos-palsar-mosaic'], datetime: '2020-01-01T00:00:00Z/2020-12-31T23:59:59Z' })
+    }, 20_000);
+    if (!reg.ok) throw new Error('register ' + reg.status);
+    const link = ((await reg.json()).links || []).find(l => l.rel === 'tilejson');
+    if (!link) throw new Error('no tilejson link');
+    const u = new URL(link.href);
+    for (const [k, v] of Object.entries({ collection: 'alos-palsar-mosaic', assets: 'HH', rescale: '0,8000', colormap_name: 'turbo' })) u.searchParams.set(k, v);
+    const tj = await fetchWithTimeout(u.toString(), {}, 20_000);
+    if (!tj.ok) throw new Error('tilejson ' + tj.status);
+    const url = ((await tj.json()).tiles || [])[0];
+    if (!url) throw new Error('no tiles');
+    palsarTiles = { url, expiresAt: Date.now() + 6 * 3600_000 };
+    return url;
+}
+const palsarLimiter = new RateLimiter(20, 60_000, 'lband-session');
+app.get('/api/lband/session', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : '';
+    const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
+    if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
+    if (!palsarLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+    if (!(await mapsAccessOk(deviceId))) return res.status(402).json({ error: 'Subscription required' });
+    try {
+        return res.json({ tiles: await getPalsarTiles(), expiresAt: palsarTiles.expiresAt });
+    } catch (e) {
+        console.warn('[lband] failed:', e.message);
+        return res.status(502).json({ error: 'Upstream error' });
+    }
+});
+
 registerMapTilerLayer('maptiler-base', 'streets-v2');
 registerMapTilerLayer('maptiler-topo', 'topo-v2');
 
