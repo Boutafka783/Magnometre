@@ -9021,5 +9021,80 @@ _map_replace(_MS, 'وNDVI وBSI والرادار مدفوعة', 'وNDVI وBSI و
 _map_replace(_MS, 'NDVI, BSI and radar are paid', 'NDVI, BSI and both radar layers are paid')
 
 
+# لائحة الاشتراك أعلى الخريطة + أقفال الطبقات المدفوعة
+_map_replace(_MS, '    Column(modifier.fillMaxSize()) {\n        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {\n',
+    '    var pass by remember { mutableStateOf<MapsPass?>(null) }\n'
+    '    var passTick by remember { mutableStateOf(0) }\n'
+    '    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) { passTick++; onPauseOrDispose { } }\n'
+    '    LaunchedEffect(passTick) { fetchMapsPass(ctx)?.let { pass = it } }\n'
+    '    val mapsLocked = pass?.let { it.paid && !it.active } == true\n'
+    '    Column(modifier.fillMaxSize()) {\n'
+    '        MapsPassCard(pass, onPay = { mapsPaywall = true }, onRefresh = { passTick++ })\n'
+    '        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {\n')
+
+# التنبيه داخل قائمة الطبقات يظهر فقط عندما تكون مقفلة
+_map_replace(_MS, '                        Text(t("صور الأقمار والتضاريس (Esri)', '                        if (mapsLocked) Text(t("صور الأقمار والتضاريس (Esri)')
+
+_map_replace(_MS, 't(d.titleAr, d.titleEn) + if (paid) t("  (مدفوعة)", "  (paid)") else "",',
+    '(if (mapsLocked && d.serverKey in PASS_KEYS) "\\uD83D\\uDD12 " else "") + t(d.titleAr, d.titleEn) + if (paid) t("  (مدفوعة)", "  (paid)") else "",')
+_map_replace(_MS, 'if (on && paid && !paidLayersUnlocked(ctx)) {',
+    'if (on && mapsLocked && d.serverKey in PASS_KEYS) {\n'
+    '                                    layersOpen = false\n'
+    '                                    mapsPaywall = true\n'
+    '                                } else if (on && paid && !paidLayersUnlocked(ctx)) {')
+
+FILES[_MS] += '''
+private val PASS_KEYS = setOf("esri-sat", "esri-hill", "ndvi", "bsi", "radar", "lband")
+
+private data class MapsPass(val paid: Boolean, val active: Boolean, val expiresAt: Long, val priceUsd: Double)
+
+@SuppressLint("HardwareIds")
+private fun passDeviceId(ctx: Context): String =
+    android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID).orEmpty()
+
+private suspend fun fetchMapsPass(ctx: Context): MapsPass? {
+    val path = "/api/maps/status?deviceId=" + java.net.URLEncoder.encode(passDeviceId(ctx), "UTF-8") +
+        "&pkg=" + io.mycompany.gradiometer.billing.BillingConfig.PACKAGE_NAME
+    val (code, body) = io.mycompany.gradiometer.net.ServerBases.get(path, setOf(200))
+    if (code != 200 || body == null) return null
+    return runCatching {
+        val j = JSONObject(body)
+        MapsPass(j.getBoolean("paid"), j.getBoolean("active"), j.getLong("expiresAt"), j.getDouble("priceUsd"))
+    }.getOrNull()
+}
+
+@Composable
+private fun MapsPassCard(pass: MapsPass?, onPay: () -> Unit, onRefresh: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    androidx.compose.material3.Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp)) {
+            val state = when {
+                pass == null -> t("جارٍ الفحص…", "Checking…")
+                pass.active -> t("✅ مفعّل", "✅ Active")
+                pass.paid -> t("🔒 غير مفعّل", "🔒 Not active")
+                else -> t("مجاني حالياً", "Free for now")
+            }
+            TextButton(onClick = { open = !open }, modifier = Modifier.fillMaxWidth()) {
+                Text(t("اشتراك الخرائط: ", "Maps pass: ") + state + if (open) "  ▲" else "  ▼")
+            }
+            if (open) {
+                if (pass != null && pass.active) Text(t("ينتهي في: ", "Expires: ") +
+                    java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(pass.expiresAt)))
+                if (pass != null && pass.paid && !pass.active) {
+                    Text(t("السعر السنوي: ", "Yearly price: ") + "%.0f$".format(pass.priceUsd))
+                    TextButton(onClick = onPay) { Text(t("اشترك الآن", "Subscribe")) }
+                }
+                TextButton(onClick = onRefresh) { Text(t("تحقق من التفعيل", "Check activation")) }
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(t("معرّف الجهاز: ", "Device ID: ") + passDeviceId(ctx), style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+'''
+
+
 if __name__ == "__main__":
     main()

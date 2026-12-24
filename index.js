@@ -6487,6 +6487,26 @@ console.log(`💳 Payments: Play=[${PLAY_PACKAGES.join(', ')}] ${androidPublishe
 NOWPAYMENTS_PACKAGES.filter(x => PLAY_PACKAGES.includes(x)).forEach(x =>
     console.warn(`⚠️ ${x} is listed under BOTH Play and NOWPayments — each app should use only one.`));
 
+// Subscription state for the app's top card and the lock icons.
+const mapsStatusLimiter = new RateLimiter(30, 60_000, 'maps-status');
+app.get('/api/maps/status', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : '';
+    const pkg = typeof req.query.pkg === 'string' ? req.query.pkg.trim() : '';
+    if (!isValidDeviceId(deviceId) || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
+    if (!mapsStatusLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+    if (!db) return res.status(503).json({ error: 'DB not ready' });
+    try {
+        const paid = await isMapsPaid();
+        const d = await db.collection('map_subscriptions').doc(deviceId).get();
+        const expiresAt = d.exists ? Number(d.data().expiresAt) || 0 : 0;
+        return res.json({ paid, active: expiresAt > Date.now(), expiresAt, priceUsd: NOWPAYMENTS_PACKS[MAPS_PACK_ID].usd });
+    } catch (e) {
+        console.warn('[maps] status failed:', e.message);
+        return res.status(500).json({ error: 'Failed' });
+    }
+});
+
 app.post('/api/nowpayments/create-invoice', async (req, res) => {
     if (!firebaseReady) return res.status(503).json({ error: 'DB not ready' });
     if (!NOWPAYMENTS_API_KEY || !BASE_URL || Object.keys(NOWPAYMENTS_PACKS).length === 0) {

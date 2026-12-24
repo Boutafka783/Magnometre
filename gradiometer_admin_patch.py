@@ -200,6 +200,34 @@ private fun fetchAdminStats(base: String, token: String, onDone: (Result<List<Ad
     }.start()
 }
 
+@android.annotation.SuppressLint("HardwareIds")
+private fun grantOwnerMaps(ctx: android.content.Context, base: String, token: String, onDone: (String) -> Unit) {
+    val id = android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID).orEmpty()
+    Thread {
+        val msg = runCatching {
+            val conn = URL(base.trim().trimEnd('/') + "/api/admin/owner-maps").openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 20000
+                conn.readTimeout = 70000
+                conn.doOutput = true
+                conn.setRequestProperty("Authorization", "Bearer " + token.trim())
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(JSONObject().put("deviceId", id).toString().toByteArray()) }
+                when (val code = conn.responseCode) {
+                    200 -> "✅ تم التفعيل. ارجع إلى صفحة الخريطة."
+                    401 -> "رمز المشرف غير صحيح"
+                    404 -> "المسار غير موجود: انشر index.js الجديد على الخادم"
+                    else -> "تعذّر التفعيل ($code)"
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrElse { "تعذّر الاتصال بالخادم" }
+        Handler(Looper.getMainLooper()).post { onDone(msg) }
+    }.start()
+}
+
 @Composable
 private fun AdminStatsScreen(onClose: () -> Unit) {
     val ctx = LocalContext.current
@@ -250,6 +278,15 @@ private fun AdminStatsScreen(onClose: () -> Unit) {
             }
             OutlinedButton(onClick = onClose) { Text("إغلاق") }
         }
+        var grantMsg by remember { mutableStateOf<String?>(null) }
+        OutlinedButton(
+            onClick = {
+                grantMsg = "جارٍ التفعيل…"
+                grantOwnerMaps(ctx, base, token) { grantMsg = it }
+            },
+            enabled = token.isNotBlank()
+        ) { Text("منح هذا الجهاز ترخيص الخرائط") }
+        grantMsg?.let { Text(it) }
         errMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         sections.forEach { sec ->
             Card(Modifier.fillMaxWidth()) {
