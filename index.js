@@ -10077,6 +10077,9 @@ function agentParseReply(text, allowed, lastStep) {
     if (a >= 0 && b > a) { try { o = JSON.parse(t.slice(a, b + 1)); } catch (e) { o = null; } }
     if (!o || typeof o !== 'object') {
         if (looksLikeCall && !lastStep) return { invalid: 'your reply was not valid JSON' };
+        // A final answer with unescaped quotes or line breaks is not valid JSON: take its text anyway.
+        const loose = t.match(/^\s*\{\s*"type"\s*:\s*"final"\s*,\s*"text"\s*:\s*"([\s\S]*)"\s*\}\s*$/);
+        if (loose) return { type: 'final', text: loose[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim() };
         return { type: 'final', text: raw.trim() };   // plain text = final answer
     }
     if (o.type === 'tool') {
