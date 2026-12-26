@@ -416,7 +416,7 @@ app.use(async (req, res, next) => {
     } catch (e) { console.warn('[openrouter] license check:', e.message); }
     // OR_ONLY_V3: licensed AI requests are charged to the license instead of being treated as free.
     if (ok && req.body && req.body.licenseKey === FREE_MODE_KEY && req.body._realLicenseKey &&
-        /^\/api\/(ai\/|agent\/|tts|generate-|edit-)/.test(req.path)) req.body.licenseKey = req.body._realLicenseKey;
+        /^\/api\/(ai\/|agent\/|tts|generate-|edit-|esp32\/compile|appbuilder\/build|site\/deploy)/.test(req.path)) req.body.licenseKey = req.body._realLicenseKey;
     orLicense.run(ok, next);
 });
 // Licensed requests with credits use OpenRouter only; everything else uses the direct provider keys.
@@ -781,6 +781,20 @@ app.get('/api/admin/nowpayments-balance', async (req, res) => {
 // POST /api/admin/billing/reconcile-pending  Authorization: Bearer <ADMIN_TOKEN>
 // This is deliberately admin-only; it never exposes API keys or raw license keys.
 // ----------------------------------------------------------------------------
+// Settles replies whose cost was not ready (e.g. the client disconnected), every 10 minutes.
+setInterval(async () => {
+    if (!firebaseReady || !OR_PAID) return;
+    try {
+        const snap = await db.collection('jobs').where('billingStatus', '==', 'pending_usage').limit(50).get();
+        for (const doc of snap.docs) {
+            const job = doc.data();
+            const usage = await getOpenRouterGenerationUsage(job.billingGenerationId);
+            if (usage) await settleOpenRouterJob({ jobId: doc.id, licenseKey: job.licenseKey,
+                provider: job.provider || 'openrouter', model: usage.model || job.model, usage });
+        }
+    } catch (e) { console.warn('[billing] auto reconcile:', String(e.message || '').slice(0, 140)); }
+}, 600_000).unref();
+
 app.post('/api/admin/billing/reconcile-pending', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
@@ -822,7 +836,7 @@ app.post('/api/admin/billing/reconcile-pending', async (req, res) => {
             try {
                 const pending = doc.data();
                 if (!pending.openRouterVideoJobId) { stillPending++; continue; }
-                const video = await (await orFetch(`videos/${encodeURIComponent(pending.openRouterVideoJobId)}`, null, 20_000)).json();
+                const video = await (await orLicense.run(true, () => orFetch(`videos/${encodeURIComponent(pending.openRouterVideoJobId)}`, null, 20_000))).json();
                 if (video.status === 'completed') {
                     if (normalizeUsage(video.usage)?.hasCost) {
                         const result = await settleOpenRouterJob({ jobId: doc.id, licenseKey: pending.licenseKey,
@@ -1250,6 +1264,36 @@ async function settleOpenRouterUsageForJob({ jobId, licenseKey, provider, model,
         return { settled: false, reason: 'usage_cost_missing' };
     }
     return settleOpenRouterJob({ jobId, licenseKey, provider, model, usage: finalUsage });
+}
+
+// Endpoints without inline usage (speech): the generation record appears a few seconds later.
+async function settleOpenRouterLater({ jobId, licenseKey, provider, model, generationId }) {
+    let usage = null;
+    for (const wait of [2000, 5000, 15000]) {
+        await new Promise(r => setTimeout(r, wait));
+        usage = await getOpenRouterGenerationUsage(generationId);
+        if (usage) break;
+    }
+    return settleOpenRouterUsageForJob({ jobId, licenseKey, provider, model, usage: usage || {}, generationId });
+}
+// One agent step: reserve 1 credit, then settle the real cost (margin + carry). Returns false when the balance is used up.
+async function chargeAgentStep({ licenseKey, deviceId, model, usage, generationId, prompt }) {
+    const { jobId } = await deductCredits(licenseKey, deviceId, 1, 'code_agent', prompt);
+    const r = await settleOpenRouterUsageForJob({ jobId, licenseKey, provider: 'openrouter', model, usage, generationId });
+    const doc = await db.collection('licenses').doc(licenseKey).get();
+    return { more: (doc.data()?.credits || 0) > 0 && !(r.unpaidPoints > 0), points: r.settled ? r.deductedPoints : 1 };
+}
+
+// One bill for a job made of several paid calls. If any cost is unknown, the upfront price is kept.
+async function settleSpent(jobId, licenseKey, spent) {
+    const total = { prompt_tokens: 0, completion_tokens: 0, cost: 0 };
+    for (const s of spent) {
+        const u = normalizeUsage(s.usage)?.hasCost ? normalizeUsage(s.usage)
+            : normalizeUsage(await getOpenRouterGenerationUsage(s.generationId));
+        if (!u?.hasCost) { console.warn('[billing] cost unknown, upfront price kept:', jobId); return; }
+        total.prompt_tokens += u.inputTokens; total.completion_tokens += u.outputTokens; total.cost += u.actualCostUsd;
+    }
+    return settleOpenRouterJob({ jobId, licenseKey, provider: 'openrouter', model: 'video-translate', usage: total });
 }
 
 async function failJob(jobId, reason) {
@@ -3201,8 +3245,14 @@ async function webContextForChat(body, licenseKey, deviceId, ip) {
     const lang = body.lang === 'en' ? 'en' : (body.lang === 'ar' ? 'ar' : (/[\u0600-\u06FF]/.test(q) ? 'ar' : 'en'));
     try {
         if (orOnly()) {
-            const out = await callPaidOR('gemini', process.env.OR_SEARCH_MODEL || 'gemini-3.5-flash-lite', [{ role: 'user', content: q }],
+            const { jobId } = await deductCredits(licenseKey, deviceId, 1, 'websearch', q);
+            let out;
+            try {
+                out = await callPaidOR('gemini', process.env.OR_SEARCH_MODEL || 'gemini-3.5-flash-lite', [{ role: 'user', content: q }],
                 'Search the web and report the relevant, current facts concisely with their source names.', [], AbortSignal.timeout(40_000), true);
+            } catch (e) { await failJob(jobId, 'web search failed'); throw e; }
+            if (jobId) await settleOpenRouterUsageForJob({ jobId, licenseKey, provider: 'openrouter', model: out.actualModel || out.model,
+                usage: out.usage || {}, generationId: out.generationId });
             return { context: 'WEB SEARCH RESULTS:\n' + out.text, sources: out.sources || [] };
         }
         return await buildWebContext(q, lang);
@@ -3988,7 +4038,7 @@ app.post('/api/ai/tts', async (req, res) => {
     }
 
     // One credit per reply (see ttsPaidReplies). Requests without replyId are charged one by one, as before.
-    const paidKey = replyId ? `${licenseKey}|${replyId}` : null;
+    const paidKey = replyId && !orOnly() ? `${licenseKey}|${replyId}` : null;   // paid TTS is billed per sentence
     let entry = paidKey ? ttsPaidReplies.get(paidKey) : null;
     if (entry && entry.exp <= Date.now()) { ttsPaidReplies.delete(paidKey); entry = null; }
 
@@ -4011,7 +4061,7 @@ app.post('/api/ai/tts', async (req, res) => {
     const jobId = entry ? null : ((charge && charge.jobId) || null); // only the request that paid can refund
 
     try {
-        let payload, contentType, ttsVoice, ttsEngine, sampleRate = null;
+        let payload, contentType, ttsVoice, ttsEngine, sampleRate = null, orTts = null;
         if (orOnly()) {
             ttsVoice = resolveTtsVoice(voiceId);
             const model = process.env.OR_TTS_MODEL || 'google/gemini-3.8-flash-lite-tts';
@@ -4020,6 +4070,7 @@ app.post('/api/ai/tts', async (req, res) => {
                 body: JSON.stringify({ model, input: cleanText, voice: ttsVoice, response_format: 'pcm' }) }, 60_000);
             if (!r.ok) throw new Error(`openrouter tts ${r.status}: ${(await r.text()).slice(0, 200)}`);
             payload = Buffer.from(await r.arrayBuffer()); contentType = 'application/octet-stream'; ttsEngine = model; sampleRate = '24000';
+            orTts = { model, generationId: r.headers.get('x-generation-id') };
         } else try {
             // 1) Edge TTS (free, no API key)
             const edge = await edgeTtsBuffer(cleanText, voiceId);
@@ -4038,7 +4089,10 @@ app.post('/api/ai/tts', async (req, res) => {
         res.set('X-Voice-Requested', String(voiceId || '').slice(0, 40));
         res.set('X-Model', ttsEngine);
 
-        if (jobId) db.collection('jobs').doc(jobId).update({
+        if (jobId && orTts) {
+            settleOpenRouterLater({ jobId, licenseKey, provider: 'openrouter', model: orTts.model, generationId: orTts.generationId })
+                .catch(e => console.error('[billing] tts settlement failed:', String(e.message || '').slice(0, 160)));
+        } else if (jobId) db.collection('jobs').doc(jobId).update({
             status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
         }).catch(() => {});
 
@@ -4195,7 +4249,7 @@ async function whisperTranscribe(audio, mime, ext, language, prompt, licensed) {
             const viaOpenRouter = a.provider === 'openai' && !!OR_PAID && url.includes('openrouter.ai');
             return { text, language: code, provider: a.provider, model: a.model,
                 ...(viaOpenRouter ? { billingProvider: 'openrouter', usage: j.usage || null,
-                    generationId: j.id || null, billingApiKey: key } : {}) };
+                    generationId: r.headers.get('x-generation-id') || j.id || null, billingApiKey: key } : {}) };
         } catch (e) {
             lastErr = e;
             console.warn(`[stt] ${a.provider}/${a.model} error: ${e && e.message}`);
@@ -4232,9 +4286,10 @@ app.post('/api/ai/stt', async (req, res) => {
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 300) : '';
 
     let jobId = null;
-    if (STT_CREDITS > 0) {
+    const sttReserve = STT_CREDITS || (licensed && !isFreeKey(licenseKey) ? 1 : 0);   // paid STT is always billed by its real cost
+    if (sttReserve > 0) {
         try {
-            const charge = await deductCredits(licenseKey, deviceId, STT_CREDITS, 'stt', 'whisper');
+            const charge = await deductCredits(licenseKey, deviceId, sttReserve, 'stt', 'whisper');
             jobId = (charge && charge.jobId) || null;
         } catch (e) {
             return sendTtsChargeError(res, e);
@@ -4560,7 +4615,7 @@ function trMergeSegments(segs) {
     return out;
 }
 
-async function trTranscribe(wavBuf, licensed) {
+async function trTranscribe(wavBuf, licensed, spent = []) {
     const attempts = [];
     if (GROQ_API_KEYS.length && !orOnly()) for (const m of WHISPER_GROQ_MODELS) attempts.push({ provider: 'groq', model: m });
     const oa = openaiSttTarget(licensed);
@@ -4597,6 +4652,7 @@ async function trTranscribe(wavBuf, licensed) {
               });
             const lname = String(j.language || '').trim().toLowerCase();
             const language = WHISPER_LANG_CODES[lname] || (/^[a-z]{2,3}$/.test(lname) ? lname : '');
+            if (a.provider === 'openai' && url.includes('openrouter.ai')) spent.push({ usage: j.usage, generationId: r.headers.get('x-generation-id') || j.id });
             return { segments: trMergeSegments(kept), language };
         } catch (e) {
             lastErr = e;
@@ -4607,7 +4663,7 @@ async function trTranscribe(wavBuf, licensed) {
 }
 
 // ---- Translation (Gemini) ---------------------------------------------------
-async function trTranslateBatch(batch, langName) {
+async function trTranslateBatch(batch, langName, spent = []) {
     if (GEMINI_API_KEYS.length === 0 && !orOnly()) throw new Error('TRANSLATE_NOT_CONFIGURED');
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -4617,6 +4673,7 @@ async function trTranslateBatch(batch, langName) {
                 const out = await callPaidOR('gemini', TRANSLATE_MODEL, [{ role: 'user', content: JSON.stringify(batch) }],
                     `Translate every line of the JSON array into natural spoken ${langName}, about as short as the original. Return ONLY a JSON array of exactly ${batch.length} strings, same order.`,
                     [], AbortSignal.timeout(60_000));
+                spent.push({ usage: out.usage, generationId: out.generationId });
                 const arr = JSON.parse(out.text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
                 if (Array.isArray(arr) && arr.length === batch.length) return arr.map(String);
                 lastErr = new Error('translate: bad reply'); continue;
@@ -4645,9 +4702,9 @@ async function trTranslateBatch(batch, langName) {
     throw lastErr || new Error('translate: failed');
 }
 
-async function trTranslate(texts, langName) {
+async function trTranslate(texts, langName, spent) {
     const out = [];
-    for (let i = 0; i < texts.length; i += 40) out.push(...await trTranslateBatch(texts.slice(i, i + 40), langName));
+    for (let i = 0; i < texts.length; i += 40) out.push(...await trTranslateBatch(texts.slice(i, i + 40), langName, spent));
     return out;
 }
 
@@ -4747,11 +4804,11 @@ async function trRender({ dir, src, out, clips, burn, dub, origVol }) {
 }
 
 async function runTranslateJob(j) {
-    const { dir, src, info, segments, lang, mode, voiceSel, origVol, deviceId, jobId } = j;
+    const { dir, src, info, segments, lang, mode, voiceSel, origVol, deviceId, jobId, licenseKey, spent } = j;
     const wantDub = mode !== 'subtitles', wantSubs = mode !== 'dub';
     const L = TRANSLATE_LANGS[lang];
 
-    const translated = await trTranslate(segments.map(s => s.text), L.name);
+    const translated = await trTranslate(segments.map(s => s.text), L.name, spent);
     const segs = segments.map((s, i) => ({ start: s.start, end: s.end, text: translated[i] })).filter(s => s.text && s.text.trim());
     if (!segs.length) throw new Error('empty translation');
 
@@ -4794,6 +4851,8 @@ async function runTranslateJob(j) {
     if (jobId) await db.collection('jobs').doc(jobId).update({
         status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
     }).catch(() => {});
+    if (jobId && spent.length) await settleSpent(jobId, licenseKey, spent)
+        .catch(e => console.error('[billing] translate settlement failed:', String(e.message || '').slice(0, 160)));
     await sendNotification(deviceId, 'video_ready', { url, prompt: label });
     console.log(`🌍 Translate/Dub done for ${deviceId}: ${mode} -> ${lang}, ${segs.length} lines`);
 }
@@ -4850,10 +4909,11 @@ app.post('/api/translate-video', upload.single('video'), async (req, res) => {
 
         // Speech to text first, so a video without speech is refunded before anything else is spent.
         let stt;
+        const spent = [];   // paid OpenRouter calls of this job
         try {
             const wav = trPath.join(dir, 'a.wav');
             await trRun(['-y', '-i', src, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav], { timeout: 120_000 });
-            stt = await trTranscribe(await fs.promises.readFile(wav), isValidLicenseKey(licenseKey));
+            stt = await trTranscribe(await fs.promises.readFile(wav), isValidLicenseKey(licenseKey), spent);
         } catch (e) {
             console.warn('[translate] STT FAILED: ' + String((e && e.message) || e).slice(0, 300));
             try { await failJob(jobId, `translate stt failed: ${e && e.message}`); } catch (_) {}
@@ -4866,7 +4926,7 @@ app.post('/api/translate-video', upload.single('video'), async (req, res) => {
 
         res.status(200).json({ status: 'started', remaining: charge.remaining, cost: tp.cost, seconds: tp.seconds, detectedLanguage: stt.language || null });
         handedOff = true;
-        runTranslateJob({ dir, src, info, segments: stt.segments, lang, mode, voiceSel, origVol, deviceId, jobId })
+        runTranslateJob({ dir, src, info, segments: stt.segments, lang, mode, voiceSel, origVol, deviceId, jobId, licenseKey, spent })
             .catch(err => {
                 console.error('Translate/Dub Error:', err.message);
                 return handleFailure(jobId, deviceId, 'video', `Translate failed: ${err.message}`, 'Translation failed');
@@ -6415,10 +6475,10 @@ async function handleFailure(jobId, deviceId, type, reason, publicMessage) {
 // 16. Google Play Billing (consumable credit packs) + AI content reports
 // ============================================================================
 let CREDITS_PRODUCTS = {
-    'credits_100': 100,
-    'credits_350': 350,
-    'credits_800': 800,
-    'credits_1800': 1800
+    'credits_100': 40,
+    'credits_350': 120,
+    'credits_800': 260,
+    'credits_1800': 520
 };
 // Optional override: PLAY_CREDITS_PRODUCTS='{"credits_100":100,"credits_500":500}'
 try {
@@ -8819,6 +8879,7 @@ app.post('/api/esp32/ai', async (req, res) => {
               'Current code:\n' + code + '\n\nCompiler output:\n' + (logText || '(empty)');
 
         esp32KeepAlive(req, res);
+        await esp32DropEmptyLicense(b, 1);
         if (!(await dailyTrialGate(req, res, 'esp32_ai'))) return;
         const result = await handleChatCore({
             licenseKey: b.licenseKey,
@@ -8963,7 +9024,7 @@ async function dailyTrialGate(req, res, feature) {
     if (AGENT_UNLIMITED_DEVICES.has(b.deviceId)) return noop;
     const key = isValidLicenseKey(b._realLicenseKey) ? b._realLicenseKey : b.licenseKey;
     if (isValidLicenseKey(key)) {
-        try { await peekLicenseCredits(key, b.deviceId); return noop; } catch (_) { /* unknown or foreign key: free rules */ }
+        try { if ((await peekLicenseCredits(key, b.deviceId)) > 0) return noop; } catch (_) { /* unknown or foreign key: free rules */ }
     }
     const f = FREE_LIMITS[feature];
     const now = Date.now();
@@ -9160,12 +9221,28 @@ app.post('/api/github-build/review', async (req, res) => {
     }
 });
 
+// A license whose balance cannot pay this ESP32 request is served like a free user (free models, daily limits).
+async function esp32DropEmptyLicense(b, need) {
+    const key = isValidLicenseKey(b._realLicenseKey) ? b._realLicenseKey : b.licenseKey;
+    if (!isValidLicenseKey(key)) return;
+    let credits = 0;
+    try { credits = await peekLicenseCredits(key, b.deviceId); } catch (_) { /* unknown key: free rules */ }
+    if (credits >= need) return;
+    b.licenseKey = FREE_MODE_KEY;
+    delete b._realLicenseKey;
+    const sel = resolveSelection({ provider: b.provider, providers: b.providers, model: b.model, models: b.models });
+    const chosen = sel.primary && (pickModel(sel.primary, sel.models) || PROVIDER_MODELS[sel.primary]?.[0]);
+    if (sel.primary && !isFreeModel(sel.primary, chosen)) b.provider = b.providers = b.model = b.models = undefined;   // paid pick: use the free models
+}
+
 async function esp32CompileHandler(req, res) {
     const b = req.body || {};
-    const { licenseKey, deviceId } = b;
+    let { licenseKey, deviceId } = b;
     if (!isValidDeviceId(deviceId)) return res.status(400).json({ error: 'Invalid device' });
     if (!isAcceptedKey(licenseKey)) return res.status(401).json({ error: 'INVALID_LICENSE', reason: 'bad_key_signature' });
     if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
+    await esp32DropEmptyLicense(b, ESP32_COST);
+    licenseKey = b.licenseKey;
 
     const board = mcuNormalizeBoard(b.board);
     const spec = MCU_BOARDS[board];
@@ -9831,7 +9908,7 @@ app.post('/api/site/deploy', async (req, res) => {
     let licensed = false;
     const realKey = isValidLicenseKey(b._realLicenseKey) ? b._realLicenseKey : licenseKey;
     if (isValidLicenseKey(realKey)) {
-        try { await peekLicenseCredits(realKey, deviceId); licensed = true; } catch (_) { /* free rules */ }
+        try { licensed = (await peekLicenseCredits(realKey, deviceId)) > 0; } catch (_) { /* free rules */ }
     }
     const freeSite = `${new Date().toISOString().slice(0, 10)}|${name}`;
     if (!licensed) {
@@ -10528,7 +10605,7 @@ if (firebaseReady) {
 
 // CODE_AGENT_V1: sandboxed coding agent for licensed users (separate from the owner's repo agent).
 require('./code_agent').attach(app, {
-    db: () => (firebaseReady ? db : null), isValidLicenseKey, isValidDeviceId, deductCredits, usageCredits,
+    db: () => (firebaseReady ? db : null), isValidLicenseKey, isValidDeviceId, deductCredits, usageCredits, chargeAgentStep,
     modelId: orModelId, orKey, hasPaidKey: () => !!OR_PAID, withPaidKey: fn => orLicense.run(true, fn)
 });
 
