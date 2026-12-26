@@ -10147,7 +10147,8 @@ function agentValidateArgs(spec, raw) {
 // Returns { type:'tool', tool, args, say, needsConfirm } | { type:'final', text } | { invalid:'why' }
 function agentParseReply(text, allowed, lastStep) {
     const raw = String(text || '');
-    const t = raw.replace(/```json|```/g, '');
+    // only the fence around the whole JSON reply is removed: fences inside "text" are the user's code blocks
+    const t = raw.trim().replace(/^```(?:json)?\s*(?=\{)/i, '').replace(/(\})\s*```$/, '$1');
     const a = t.indexOf('{'), b = t.lastIndexOf('}');
     const looksLikeCall = /"tool"\s*:/.test(t);
     let o = null;
@@ -10181,6 +10182,7 @@ function agentSystemPrompt(allowed, lang, lastStep) {
         'Reply with exactly ONE JSON object and nothing else. Two forms:',
         '{"type":"tool","tool":"<name>","args":{...},"say":"<one short sentence for the user>"}',
         '{"type":"final","text":"<your answer to the user>"}',
+        'When the answer contains code, put the complete code inside "text" as a fenced markdown block with its language, JSON-escaped.',
         'Available tools:',
         list,
         /* ZV-LABCHAT V1 */
