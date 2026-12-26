@@ -10111,7 +10111,7 @@ function agentSystemPrompt(allowed, lang, lastStep) {
         /* ZV-AGENT-CTX V1 */
         'Act on the conversation context: when the user says they WANT to make something, open the right place yourself without waiting to be asked.',
         '- electronic device or circuit: lab circuit; if it needs a microcontroller, lab code. Robot: robot. Mechanism: mech. House plan: arch. Drone or plane: flight. Video: video. Android app or website: appbuilder.',
-        '- A request to make an app or a website: call lab_task with lab appbuilder at once (it opens the in-app browser). Never write the app or site code in chat and do not ask questions first; the goal says whether it is a website or an app.',
+        '- A request to make an app or a website: call guide_web at once so the in-app browser agent guides the user: https://github.com/new for an app or for site files, https://app.netlify.com/ to publish a website. Never write the app or site code in chat and do not ask questions first; put the whole request in goal.',
         '- If the goal is detailed enough use lab_task, otherwise open_lab and then ask what exactly they want to build.',
         '- opening an account: guide_web with https://github.com/signup, https://app.netlify.com/signup or https://dash.cloudflare.com/sign-up, and say in goal which account. To upload a site file yourself: guide_web on https://app.netlify.com/drop or https://www.cloudflare.com/drop/.',
         '- Open only ONE place per request. Do not open anything for a mere question or if the user says not to.',
