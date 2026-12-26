@@ -38,7 +38,7 @@ fun RockCard() {
     var analysis by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    var saved by remember { mutableStateOf(root.list()?.sortedDescending() ?: emptyList()) }
+    var saved by remember { mutableStateOf<List<String>>(history(root)) }
 
     fun open(read: () -> Bitmap?, after: () -> Unit = {}) {
         busy = true; message = ""
@@ -109,7 +109,7 @@ fun RockCard() {
                     enhanced?.let { e -> File(dir, "enhanced.jpg").outputStream().use { e.compress(Bitmap.CompressFormat.JPEG, 95, it) } }
                     File(dir, "record.json").writeText(JSONObject().put("notes", notes).put("analysis", analysis).toString())
                 }.isSuccess) "تم الحفظ على الهاتف" else "تعذر الحفظ"
-            saved = root.list()?.sortedDescending() ?: emptyList()
+            saved = history(root)
         }) { Text("حفظ التوثيق") }
     }
     if (message.isNotEmpty()) Text(message)
@@ -124,6 +124,8 @@ fun RockCard() {
         }) { Text("↺ $name") }
     }
 }
+
+private fun history(root: File): List<String> = root.list()?.toList().orEmpty().sortedDescending()
 
 // decorrelation stretch: تدوير RGB على محاوره الرئيسية وتوحيد تباينها ثم إرجاعه
 private fun stretch(src: Bitmap): Bitmap {
