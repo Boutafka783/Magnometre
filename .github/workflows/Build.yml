@@ -188,6 +188,9 @@ jobs:
       - name: Apply Agent patch
         run: python3 gradiometer_agent_patch.py .
 
+      - name: Apply RTI patch
+        run: python3 gradiometer_rti_patch.py .
+
       - name: Decode Keystore
         shell: bash
         run: echo "$KEYSTORE_BASE64" | base64 -d > app/release.jks
