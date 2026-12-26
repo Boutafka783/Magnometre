@@ -4434,7 +4434,7 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: type });
 
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, type, prompt);
-        res.status(200).json(type === 'video' ? { status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds } : { status: 'started', remaining });
+        res.status(200).json(type === 'video' ? { status: 'started', jobId, remaining, cost, quality: vp.quality, seconds: vp.seconds } : { status: 'started', remaining });
         (type === 'video' ? orVideoOpts.run({ ...vp, aspect: videoAspect(body.aspectRatio), requestId: jobId }, () => generateVideoPaidChain(prompt, deviceId, jobId, body.model)) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
             console.error(`Background error (${type}):`, err.message);
             handleFailure(jobId, deviceId, type, `Start failed: ${err.message}`, 'Generation failed to start');
@@ -4470,6 +4470,23 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
         if (e.message === 'INSUFFICIENT_CREDITS') return res.status(402).json({ error: 'Insufficient credits' });
         if (e.message === 'LICENSE_BOUND_TO_OTHER_DEVICE') return res.status(403).json({ error: 'License used on another device' });
         if (e.message === 'INVALID_LICENSE') return res.status(401).json({ error: 'Invalid license' });
+        return res.status(500).json({ error: 'Internal error' });
+    }
+});
+
+// Lets the app collect a video it paid for after being closed. Only the device that started the job can read it.
+app.get('/api/video-job', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const { jobId, deviceId } = req.query;
+    if (!isValidDeviceId(deviceId) || typeof jobId !== 'string' || !/^[A-Za-z0-9]{10,40}$/.test(jobId)) return res.status(400).json({ error: 'Invalid request' });
+    if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
+    try {
+        const job = (await db.collection('jobs').doc(jobId).get()).data();
+        if (!job || job.deviceId !== deviceId || job.type !== 'video') return res.status(404).json({ error: 'Not found' });
+        if (job.status === 'completed' && job.videoUrl) return res.json({ status: 'completed', url: job.videoUrl });
+        return res.json({ status: job.status === 'pending' ? 'pending' : 'failed' });
+    } catch (e) {
+        console.error('video-job:', e.message);
         return res.status(500).json({ error: 'Internal error' });
     }
 });
@@ -4515,7 +4532,7 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
         if (audio && !OR_PAID) return res.status(400).json({ error: 'Gemini Omni does not accept audio' });
     const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
-        res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
+        res.status(200).json({ status: 'started', jobId, remaining, cost, quality: vp.quality, seconds: vp.seconds });
         orVideoOpts.run({ ...vp, aspect: videoAspect(body.aspectRatio), last, refs, requestId: jobId }, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(err => {
             console.error('Video-from-refs Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Image/audio video failed: ${err.message}`, 'Generation failed');
@@ -5355,7 +5372,7 @@ async function omniSaveAndNotify(buffer, deviceId, jobId, prompt) {
         url: signedUrl, prompt: prompt || '', createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
     if (jobId) await db.collection('jobs').doc(jobId).update({
-        status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
+        status: 'completed', videoUrl: signedUrl, completedAt: admin.firestore.FieldValue.serverTimestamp()
     }).catch(() => {});
     await sendNotification(deviceId, 'video_ready', { url: signedUrl, prompt: String(prompt || '') });
 }
