@@ -730,23 +730,10 @@ app.get('/api/admin/openrouter-credits', async (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
-// BYBIT_BALANCE_V1 — GET /api/admin/bybit-balance   header "Authorization: Bearer <ADMIN_TOKEN>"
-// Read-only Funding + Unified + Earn balances (Earn needs the "Earn" key permission). Use a Read-Only Bybit key; key and secret never leave the server.
-// Env: BYBIT_API_KEY, BYBIT_API_SECRET, optional BYBIT_BASE_URL (default https://api.bybit.com).
+// NOWPAYMENTS_BALANCE_V1 — GET /api/admin/nowpayments-balance   header "Authorization: Bearer <ADMIN_TOKEN>"
+// Read-only NOWPayments custody balance. Env: NOWPAYMENTS_API_KEY (never leaves the server).
 // ----------------------------------------------------------------------------
-async function bybitGet(path, query, key, secret) {
-    const base = (process.env.BYBIT_BASE_URL || 'https://api.bybit.com').trim().replace(/\/+$/, '');
-    const ts = String(Date.now()), recv = '10000';
-    const sign = crypto.createHmac('sha256', secret).update(ts + key + recv + query).digest('hex');
-    const r = await fetchWithTimeout(`${base}${path}?${query}`, { headers: {
-        'X-BAPI-API-KEY': key, 'X-BAPI-TIMESTAMP': ts, 'X-BAPI-RECV-WINDOW': recv, 'X-BAPI-SIGN': sign
-    } });
-    if (!r.ok) throw new Error('http_' + r.status);
-    const d = await r.json();
-    if (d.retCode !== 0) throw new Error('bybit_' + d.retCode);
-    return d.result || {};
-}
-app.get('/api/admin/bybit-balance', async (req, res) => {
+app.get('/api/admin/nowpayments-balance', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
         if (!ADMIN_TOKEN) return res.status(503).json({ ok: false, error: 'ADMIN_TOKEN is not set on the server' });
@@ -760,29 +747,25 @@ app.get('/api/admin/bybit-balance', async (req, res) => {
             if (adminFails.size > 2000) adminFails.clear();
             return res.status(401).json({ ok: false, error: 'unauthorized' });
         }
-        const key = (process.env.BYBIT_API_KEY || '').trim();
-        const secret = (process.env.BYBIT_API_SECRET || '').trim();
-        if (!key || !secret) return res.json({ ok: false, error: 'no_key' });
-        const nonZero = list => (list || [])
-            .map(c => ({ coin: c.coin, amount: String(c.walletBalance || '0') }))
-            .filter(c => Number(c.amount) !== 0);
-        const earn = category => bybitGet('/v5/earn/position', 'category=' + category, key, secret)
-            .then(x => ({ coins: nonZero((x.list || []).map(p => ({ coin: p.coin, walletBalance: p.amount }))) }))
-            .catch(e => ({ error: e.message }));
-        // Each account is fetched on its own, so one failure does not hide the others.
-        const [funding, unified, earnFlexible, earnOnChain] = await Promise.all([
-            bybitGet('/v5/asset/transfer/query-account-coins-balance', 'accountType=FUND', key, secret)
-                .then(x => ({ coins: nonZero(x.balance) }))
-                .catch(e => ({ error: e.message })),
-            bybitGet('/v5/account/wallet-balance', 'accountType=UNIFIED', key, secret)
-                .then(x => { const a = (x.list || [])[0] || {}; return { totalUsd: String(a.totalEquity || '0'), coins: nonZero(a.coin) }; })
-                .catch(e => ({ error: e.message })),
-            earn('FlexibleSaving'),
-            earn('OnChain')
-        ]);
-        res.json({ ok: true, funding, unified, earnFlexible, earnOnChain });
+        const key = (process.env.NOWPAYMENTS_API_KEY || '').trim();
+        if (!key) return res.json({ ok: false, error: 'no_key' });
+        const r = await fetchWithTimeout('https://api.nowpayments.io/v1/balance', { headers: { 'x-api-key': key } });
+        if (r.status === 401 || r.status === 403) {
+            // Pass NOWPayments' own reason to the admin screen (never the key).
+            const why = await r.json().catch(() => ({}));
+            const reason = String(why.message || why.code || 'key rejected').split(key).join('***').slice(0, 160);
+            console.warn('[admin] nowpayments-balance rejected:', r.status, reason);
+            return res.json({ ok: false, error: r.status + ': ' + reason });
+        }
+        if (!r.ok) return res.json({ ok: false, error: 'nowpayments_' + r.status });
+        const d = await r.json();
+        const coins = Object.entries(d || {})
+            .filter(([, v]) => v && typeof v === 'object')
+            .map(([coin, v]) => ({ coin, amount: String(v.amount || 0), pending: String(v.pendingAmount || 0) }))
+            .filter(c => Number(c.amount) !== 0 || Number(c.pending) !== 0);
+        res.json({ ok: true, coins });
     } catch (e) {
-        console.warn('[admin] bybit-balance failed:', e.message);
+        console.warn('[admin] nowpayments-balance failed:', e.message);
         res.status(500).json({ ok: false });
     }
 });
