@@ -10243,7 +10243,7 @@ function agentPhonePrompt(allowed, lang, lastStep) {
 function agentCleanMessages(messages, phone) {
     const out = [];
     let list = Array.isArray(messages) ? messages : [];
-    if (phone && list.length > 23) list = [list[0], ...list.slice(-22)];   // never drop the user's goal
+    if (list.length > 23) list = [list[0], ...list.slice(-22)];   // never drop the user's goal
     for (const m of list.slice(-24)) {
         if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
         let c = String(m.content === undefined || m.content === null ? '' : m.content);
@@ -10338,8 +10338,17 @@ app.post('/api/agent/step', async (req, res) => {
     }
 
     const phone = body.phone === true;
-    const maxSteps = licensed ? (phone ? 15 : AGENT_MAX_STEPS_PAID) : AGENT_MAX_STEPS_FREE;
-    const step = Math.max(0, Math.min(50, parseInt(body.step, 10) || 0));
+    // ZV-UNLIMITED: no step limit only when every step is charged to a license that still has points.
+    let unlimited = false;
+    const payKey = isValidLicenseKey(licenseKey) ? licenseKey : null;
+    if (payKey) {
+        let points;
+        try { points = await peekLicenseCredits(payKey, deviceId); } catch (e) { return res.status(402).json({ error: 'LICENSE_REQUIRED', reason: e.message }); }
+        if (points <= 0) return res.status(402).json({ error: 'INSUFFICIENT_CREDITS' });
+        unlimited = true;
+    }
+    const maxSteps = unlimited ? 100000 : licensed ? (phone ? 15 : AGENT_MAX_STEPS_PAID) : AGENT_MAX_STEPS_FREE;
+    const step = Math.max(0, Math.min(100000, parseInt(body.step, 10) || 0));
     if (step >= maxSteps) return res.json({ ok: true, type: 'final', text: '', limit: true });
     const lastStep = step === maxSteps - 1;
 
