@@ -1974,11 +1974,16 @@ async function orVideo(prompt, image) {
     const vp = orVideoOpts.getStore() || { seconds: VIDEO_DEFAULT_SECONDS, quality: VIDEO_DEFAULT_QUALITY };
     if (vp.seconds > 15) throw new Error('openrouter video: max 15 seconds');   // fail and refund, never shorten
     // Paid video from an image uses Wan; text-to-video stays on Gemini Omni.
-    const model = image ? OR_AUDIO_VIDEO_MODEL : await orModelId('gemini', GEMINI_VIDEO_MODEL);
+    const model = (image || vp.refs?.length) ? OR_AUDIO_VIDEO_MODEL : await orModelId('gemini', GEMINI_VIDEO_MODEL);
     return orVideoChain([model, ...OR_VIDEO_EXTRA], { prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
-        ...(image ? { frame_images: [{ type: 'image_url', image_url: { url: orDataUrl(image) }, frame_type: 'first_frame' }] } : {}) });
+        ...(vp.aspect ? { aspect_ratio: vp.aspect } : {}),
+        ...(image ? { frame_images: [{ ...orImagePart(image), frame_type: 'first_frame' },
+            ...(vp.last ? [{ ...orImagePart(vp.last), frame_type: 'last_frame' }] : [])] }
+            : vp.refs?.length ? { input_references: vp.refs.map(orImagePart) } : {}) });
 }
 const orResolution = vp => vp.quality === '1080p' ? '1080p' : '720p';
+const videoAspect = v => ['16:9', '9:16'].includes(v) ? v : undefined;
+const orImagePart = file => ({ type: 'image_url', image_url: { url: orDataUrl(file) } });
 const orDataUrl = (file, mime) => `data:${mime || file.mimetype};base64,${file.buffer.toString('base64')}`;
 
 // Video editing: the source video goes to Gemini Omni as a reference. No duration: the edit keeps the clip's own length.
@@ -4430,7 +4435,7 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
 
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, type, prompt);
         res.status(200).json(type === 'video' ? { status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds } : { status: 'started', remaining });
-        (type === 'video' ? orVideoOpts.run({ ...vp, requestId: jobId }, () => generateVideoPaidChain(prompt, deviceId, jobId, body.model)) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
+        (type === 'video' ? orVideoOpts.run({ ...vp, aspect: videoAspect(body.aspectRatio), requestId: jobId }, () => generateVideoPaidChain(prompt, deviceId, jobId, body.model)) : generateMusicPaidChain(prompt, deviceId, jobId)).catch(err => {
             console.error(`Background error (${type}):`, err.message);
             handleFailure(jobId, deviceId, type, `Start failed: ${err.message}`, 'Generation failed to start');
         });
@@ -4475,7 +4480,7 @@ const REF_IMAGE_MAX = 15 * 1024 * 1024;
 const REF_AUDIO_MIMES = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/aac', 'audio/flac', 'audio/mp4', 'audio/x-m4a'];
 const REF_AUDIO_MAX = 30 * 1024 * 1024;
 
-app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 }, { name: 'audio', maxCount: 1 }]), async (req, res) => {
+app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 }, { name: 'audio', maxCount: 1 }, { name: 'lastFrame', maxCount: 1 }, { name: 'ref', maxCount: 3 }]), async (req, res) => {
     const body = req.body || {};
     const { deviceId, licenseKey } = body;
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
@@ -4483,7 +4488,13 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
     const image = files.image && files.image[0];
     const audio = files.audio && files.audio[0];
     if (!isValidDeviceId(deviceId)) return res.status(400).json({ error: 'Invalid device' });
-    if (!image && !audio) return res.status(400).json({ error: 'No image or audio uploaded' });
+    const last = files.lastFrame && files.lastFrame[0];
+    const refs = files.ref || [];
+    if (!image && !audio && !refs.length) return res.status(400).json({ error: 'No image or audio uploaded' });
+    if ([...refs, ...(last ? [last] : [])].some(f => !REF_IMAGE_MIMES.includes(f.mimetype) || f.size > REF_IMAGE_MAX)) return res.status(400).json({ error: 'Invalid image' });
+    // Last frame and references are sent only by the OpenRouter path: refuse rather than drop them after charging.
+    const advanced = Boolean(last || refs.length);
+    if (advanced && (!OR_PAID || audio || (last && !image) || (refs.length && image))) return res.status(400).json({ error: 'Unsupported combination' });
     if (prompt.length < 3 || prompt.length > 500) return res.status(400).json({ error: 'Invalid prompt' });
     if (image && (!REF_IMAGE_MIMES.includes(image.mimetype) || image.size > REF_IMAGE_MAX)) return res.status(400).json({ error: 'Invalid image' });
     if (audio && (!REF_AUDIO_MIMES.includes(audio.mimetype) || audio.size > REF_AUDIO_MAX)) return res.status(400).json({ error: 'Invalid audio' });
@@ -4493,7 +4504,7 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
     const cost = vp.cost;
     try {
         const licensed = omniReady() && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
-        if (!licensed && !((await creditsIfLicensed(licenseKey, deviceId)) > 0) && HF_REF_VIDEOS.length > 0 && await claimVideoTrial(req.ip, deviceId)) {
+        if (!licensed && !((await creditsIfLicensed(licenseKey, deviceId)) > 0) && HF_REF_VIDEOS.length > 0 && !advanced && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
             res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
             runRefsFree({ image, audio, prompt, deviceId });
@@ -4505,7 +4516,7 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
     const publicBase = `https://${req.get('host')}`;   // the server that holds the temporary audio
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
         res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
-        orVideoOpts.run({ ...vp, requestId: jobId }, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(err => {
+        orVideoOpts.run({ ...vp, aspect: videoAspect(body.aspectRatio), last, refs, requestId: jobId }, () => generateVideoFromRefsWithOmni(image, audio, prompt, deviceId, jobId, publicBase)).catch(err => {
             console.error('Video-from-refs Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Image/audio video failed: ${err.message}`, 'Generation failed');
         });
