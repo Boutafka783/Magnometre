@@ -67,7 +67,7 @@ fun AgentCard(lat: String, lon: String) {
                     if (StudioState.notes.isNotBlank()) info.appendLine("ملاحظات الباحث: " + StudioState.notes)
                     val body = JSONObject().put("deviceId", id).put("summary", info.toString().take(6000)).put("images", images)
                     if (y != null && x != null) body.put("lat", y).put("lon", x)
-                    val c = java.net.URL(ServerBases.ALL.first() + "/api/studio/agent").openConnection() as java.net.HttpURLConnection
+                    val c = java.net.URL(ServerBases.healthy() + "/api/studio/agent").openConnection() as java.net.HttpURLConnection
                     try {
                         c.requestMethod = "POST"; c.doOutput = true
                         c.connectTimeout = 12_000; c.readTimeout = 120_000

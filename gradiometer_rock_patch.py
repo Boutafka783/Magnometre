@@ -82,7 +82,7 @@ fun RockCard() {
                     runCatching {
                         val jpeg = java.io.ByteArrayOutputStream().also { source.compress(Bitmap.CompressFormat.JPEG, 85, it) }
                         val body = JSONObject().put("deviceId", id).put("image", Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)).toString()
-                        val c = java.net.URL(ServerBases.ALL.first() + "/api/studio/rock").openConnection() as java.net.HttpURLConnection
+                        val c = java.net.URL(ServerBases.healthy() + "/api/studio/rock").openConnection() as java.net.HttpURLConnection
                         try {
                             c.requestMethod = "POST"; c.doOutput = true
                             c.connectTimeout = 12_000; c.readTimeout = 90_000

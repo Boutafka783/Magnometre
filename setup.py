@@ -8470,6 +8470,20 @@ object ServerBases {
         return last
     }
 
+    /** أول خادم يرد على فحص سريع (أي رمز أقل من 500)، وإلا الأول. يُستدعى من خيط IO قبل طلبات POST. */
+    fun healthy(): String = ALL.firstOrNull { base ->
+        runCatching {
+            val c = URL(base + "/api/config").openConnection() as HttpURLConnection
+            try {
+                c.connectTimeout = 6_000
+                c.readTimeout = 8_000
+                c.responseCode < 500
+            } finally {
+                c.disconnect()
+            }
+        }.getOrDefault(false)
+    } ?: PRIMARY
+
     suspend fun get(path: String, accept: Set<Int> = setOf(200, 202)): Pair<Int, String?> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { getBlocking(path, accept) }
 }

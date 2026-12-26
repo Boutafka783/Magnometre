@@ -41,7 +41,7 @@ fun TerrainCard(lat: String, lon: String) {
             var code = 0
             views = withContext(Dispatchers.IO) {
                 runCatching {
-                    val c = java.net.URL(ServerBases.ALL.first() + "/api/studio/dem").openConnection() as java.net.HttpURLConnection
+                    val c = java.net.URL(ServerBases.healthy() + "/api/studio/dem").openConnection() as java.net.HttpURLConnection
                     try {
                         c.requestMethod = "POST"; c.doOutput = true
                         c.connectTimeout = 12_000; c.readTimeout = 90_000

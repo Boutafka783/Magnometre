@@ -56,7 +56,7 @@ fun StudioScreen(modifier: Modifier, onBack: () -> Unit) {
                 .put("lat", y).put("lon", x).put("from", from).put("to", to).put("metric", metric).toString()
             val (code, bitmap) = withContext(Dispatchers.IO) {
                 runCatching {
-                    val c = java.net.URL(ServerBases.ALL.first() + "/api/studio/change").openConnection() as java.net.HttpURLConnection
+                    val c = java.net.URL(ServerBases.healthy() + "/api/studio/change").openConnection() as java.net.HttpURLConnection
                     try {
                         c.requestMethod = "POST"; c.doOutput = true
                         c.connectTimeout = 12_000; c.readTimeout = 90_000
