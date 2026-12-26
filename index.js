@@ -4461,7 +4461,7 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
     try {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
-        res.status(200).json({ status: 'started', remaining, cost, quality: vp.quality, seconds: vp.seconds });
+        res.status(200).json({ status: 'started', jobId: OR_PAID ? jobId : null, remaining, cost, quality: vp.quality, seconds: vp.seconds });
         orVideoOpts.run({ ...vp, requestId: jobId }, async () => (OR_PAID || useOmni(body.model)) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
             console.error('Edit Video Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Edit failed: ${err.message}`, 'Edit failed');
