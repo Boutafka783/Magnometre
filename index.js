@@ -264,6 +264,7 @@ function isValidLicenseKey(key) {
     try { return nacl.sign.detached.verify(Buffer.from(nonce, 'utf-8'), sb, ED25519_PUBLIC_KEY); }
     catch { return false; }
 }
+const licenseAllows = require('./license_restore').allows;
 const isValidDeviceId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(id);
 
 // ----------------------------------------------------------------------------
@@ -383,9 +384,9 @@ app.use(async (req, res, next) => {
         if (process.env.OPENROUTER_PAID_API_KEY && req.method === 'POST' && firebaseReady && isValidLicenseKey(key)) {
             const doc = await db.collection('licenses').doc(key).get();
             const d = doc.exists ? doc.data() : null;
-            ok = !!d && (d.credits || 0) > 0 && (!d.deviceId || d.deviceId === b.deviceId);
+            ok = !!d && (d.credits || 0) > 0 && licenseAllows(d, b.deviceId);
             // TWO_TIERS: a license of this device with no points left is served as a free user.
-            if (d && !((d.credits || 0) > 0) && (!d.deviceId || d.deviceId === b.deviceId)) dropToFreeTier(req, res);
+            if (d && !((d.credits || 0) > 0) && licenseAllows(d, b.deviceId)) dropToFreeTier(req, res);
         }
     } catch (e) { console.warn('[openrouter] license check:', e.message); }
     // OR_ONLY_V3: licensed AI requests are charged to the license instead of being treated as free.
@@ -1048,7 +1049,7 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt, minBalanc
     if (type === 'esp32' || type === 'appbuilder' || type === 'sitedeploy') {
         const doc = await db.collection('licenses').doc(licenseKey).get();
         if (!doc.exists) throw new Error('INVALID_LICENSE');
-        if (doc.data().deviceId && doc.data().deviceId !== deviceId) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
+        if (!licenseAllows(doc.data(), deviceId)) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
         return { remaining: doc.data().credits || 0, jobId: null };
     }
     // PAID_ONLY_ROUTE: points are spent only on the paid OpenRouter path, so without its key nothing is charged.
@@ -1059,7 +1060,7 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt, minBalanc
         const doc = await tx.get(ref);
         if (!doc.exists) throw new Error('INVALID_LICENSE');
         const data = doc.data();
-        if (data.deviceId && data.deviceId !== deviceId) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
+        if (!licenseAllows(data, deviceId)) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
         const cur = data.credits || 0;
         // Debt from an underfunded reply is collected first (a top-up covers it automatically).
         const debt = Math.max(0, Math.floor(Number(data.billingDebtPoints) || 0));
@@ -2654,7 +2655,7 @@ app.post('/api/balance', async (req, res) => {
         const doc = await db.collection('licenses').doc(licenseKey).get();
         if (!doc.exists) return res.status(404).json({ error: 'License not found' });
         const data = doc.data();
-        if (data.deviceId && data.deviceId !== deviceId) return res.status(403).json({ error: 'License used on another device' });
+        if (!licenseAllows(data, deviceId)) return res.status(403).json({ error: 'License used on another device' });
         const credits = data.credits || 0;
         // points = sale value in USD: $10 of OpenRouter usage + 40% margin = 14 points = 140 credits.
         res.json({ credits, points: Math.round(credits * CREDIT_USD * 100) / 100, mode: credits > 0 ? 'licensed' : 'free' });
@@ -4349,7 +4350,7 @@ async function hasPaidLicense(key, deviceId) {
     try {
         const doc = await db.collection('licenses').doc(key).get();
         const d = doc.exists ? doc.data() : null;
-        return !!d && (d.credits || 0) > 0 && (!d.deviceId || d.deviceId === deviceId);
+        return !!d && (d.credits || 0) > 0 && licenseAllows(d, deviceId);
     } catch (e) { console.warn('[stt] license check:', e.message); return false; }
 }
 
@@ -5660,7 +5661,7 @@ async function peekLicenseCredits(licenseKey, deviceId) {
     const doc = await db.collection('licenses').doc(licenseKey).get();
     if (!doc.exists) throw new Error('INVALID_LICENSE');
     const data = doc.data();
-    if (data.deviceId && data.deviceId !== deviceId) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
+    if (!licenseAllows(data, deviceId)) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
     return data.credits || 0;
 }
 
@@ -6571,6 +6572,22 @@ async function releaseMusicTrial(deviceId) {
 }
 
 // Lists the free music models the app can offer in its picker (value = `model` for /api/generate-music).
+// WEB_MUSIC_RESULT_V1: browsers get no FCM push, so they poll for their newest track. Web device ids only.
+app.get(['/api/music-result', '/api/video-result'], async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const { deviceId } = req.query;
+    if (!isValidDeviceId(deviceId) || !deviceId.startsWith('zvweb_')) return res.status(400).json({ error: 'Invalid request' });
+    if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
+    try {
+        const snap = await db.collection(req.path.endsWith('video-result') ? 'videos' : 'musics').doc(deviceId).collection('items').orderBy('createdAt', 'desc').limit(1).get();
+        const item = snap.docs[0];
+        return res.json(item ? { id: item.id, url: item.data().url } : { id: null });
+    } catch (e) {
+        console.error('music-result:', e.message);
+        return res.status(500).json({ error: 'Internal error' });
+    }
+});
+
 app.get('/api/music-models', (req, res) => {
     res.json({ models: HF_MUSICS.map(x => ({ id: x.id, label: x.label })) });
 });
@@ -7076,7 +7093,7 @@ app.post('/nowpayments/ipn', async (req, res) => {
                 const snap = await tx.get(ref);
                 if (snap.exists) {
                     const d = snap.data();
-                    if (!d.deviceId || d.deviceId === o.deviceId) { licRef = ref; cur = d.credits || 0; }
+                    if (licenseAllows(d, o.deviceId)) { licRef = ref; cur = d.credits || 0; }
                 }
             }
             if (!licRef) {
@@ -8400,7 +8417,7 @@ app.post('/api/lab/save', async (req, res) => {
         const lic = await db.collection('licenses').doc(licenseKey).get();
         if (!lic.exists) return res.status(401).json({ error: 'Invalid license' });
         const ld = lic.data();
-        if (ld.deviceId && ld.deviceId !== deviceId) return res.status(403).json({ error: 'LICENSE_BOUND' });
+        if (!licenseAllows(ld, deviceId)) return res.status(403).json({ error: 'LICENSE_BOUND' });
     } catch (_) { return res.status(500).json({ error: 'save failed' }); }
 
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -8462,7 +8479,7 @@ app.post('/api/circuit/save', async (req, res) => {
         const lic = await db.collection('licenses').doc(licenseKey).get();
         if (!lic.exists) return res.status(401).json({ error: 'Invalid license' });
         const ld = lic.data();
-        if (ld.deviceId && ld.deviceId !== deviceId) return res.status(403).json({ error: 'LICENSE_BOUND' });
+        if (!licenseAllows(ld, deviceId)) return res.status(403).json({ error: 'LICENSE_BOUND' });
     } catch (_) { return res.status(500).json({ error: 'save failed' }); }
 
     for (let attempt = 0; attempt < 5; attempt++) {
