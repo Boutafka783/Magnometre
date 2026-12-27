@@ -1079,6 +1079,15 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
     if (isFreeKey(licenseKey)) return { remaining: 0, jobId: null }; // free mode: nothing to charge, nothing to refund
     if (!firebaseReady) throw new Error('DB_NOT_READY');
     if (!Number.isInteger(cost) || cost < 1 || cost > 2000) throw new Error('INVALID_COST');
+    // MODEL_USAGE_ONLY: compiling, APK builds and site publishing use no AI model, so they never cost points.
+    if (type === 'esp32' || type === 'appbuilder' || type === 'sitedeploy') {
+        const doc = await db.collection('licenses').doc(licenseKey).get();
+        if (!doc.exists) throw new Error('INVALID_LICENSE');
+        if (doc.data().deviceId && doc.data().deviceId !== deviceId) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
+        return { remaining: doc.data().credits || 0, jobId: null };
+    }
+    // PAID_ONLY_ROUTE: points are spent only on the paid OpenRouter path, so without its key nothing is charged.
+    if (!OR_PAID) throw new Error('PAID_ROUTE_UNAVAILABLE');
     const ref = db.collection('licenses').doc(licenseKey);
     const jobRef = db.collection('jobs').doc();
     const remaining = await db.runTransaction(async (tx) => {
@@ -1621,9 +1630,10 @@ function buildModelChain(order, models, fallback, primary, onlyFree, allowModera
     const seen = new Set();
     // Paid: only the providers served through OpenRouter. Moderation keeps its own model.
     if (orOnly()) {
-        const viaOR = order.filter(p => OR_VENDOR[p] || p === 'openrouter');
+        // PAID_ONLY_ROUTE: no free providers and no ':free' models while points are being spent.
+        const viaOR = order.filter(p => OR_VENDOR[p]);
         order = viaOR.length ? viaOR : Object.keys(OR_VENDOR).reverse();
-        if (!OR_VENDOR[primary] && primary !== 'openrouter') primary = undefined;
+        if (!OR_VENDOR[primary]) primary = undefined;
     }
     const main = primary || order[0];
     const strict = fallback === false || (allowModeration && main === 'mistral');
@@ -9350,7 +9360,7 @@ async function esp32CompileHandler(req, res) {
     if (!isValidDeviceId(deviceId)) return res.status(400).json({ error: 'Invalid device' });
     if (!isAcceptedKey(licenseKey)) return res.status(401).json({ error: 'INVALID_LICENSE', reason: 'bad_key_signature' });
     if (!firebaseReady) return res.status(503).json({ error: 'Service not ready' });
-    await esp32DropEmptyLicense(b, ESP32_COST);
+    await esp32DropEmptyLicense(b, 1);
     licenseKey = b.licenseKey;
 
     const board = mcuNormalizeBoard(b.board);
