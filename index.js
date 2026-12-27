@@ -4,11 +4,10 @@
 // Production-ready: rate limits · SSRF guard · fixed models · TTS credits
 //                 · no-loopback circuit · trust proxy · async refund
 //
-// Dependencies: npm install googleapis cheerio   (googleapis: Google Play API — credit packs · cheerio: /api/ai/browse)
-// Play Store env: PLAY_SERVICE_ACCOUNT (JSON) · PLAY_PACKAGE_NAME (applicationId) ·
-//                 SUPPORT_EMAIL (shown on /privacy and /delete-data) · APP_NAME (optional)
+// Dependencies: npm install cheerio   (cheerio: /api/ai/browse)
+// Env: SUPPORT_EMAIL (shown on /privacy and /delete-data) · APP_NAME (optional)
 // Free/paid switch: Firebase Remote Config parameter is_payment_enabled (fallback: Firestore config/app), cached 60 s.
-// Public pages for Play Console: GET /privacy (privacy policy URL) · GET /delete-data (data deletion URL)
+// Public pages: GET /privacy (privacy policy URL) · GET /delete-data (data deletion URL)
 // ══════════════════════════════════════════════════════════════════════════════
 
 'use strict';
@@ -16,37 +15,8 @@
 const express = require('express');
 const crypto = require('crypto');
 const admin = require('firebase-admin');
-const { normalizeUsage, calculateBilling, utcDayMonth } = require('./billing_core');
+const { normalizeUsage, calculateBilling, utcDayMonth, planCharge } = require('./billing_core');
 
-// Google Play Developer API (Service Account) — verifies and consumes credit-pack purchases.
-let androidPublisher = null;
-try {
-    const playCreds = JSON.parse(process.env.PLAY_SERVICE_ACCOUNT || '{}');
-    if (playCreds.client_email && playCreds.private_key) {
-        // Light load: only the Android Publisher API (the full "googleapis" package loads ~400 APIs = slow start, lots of RAM).
-        let GoogleAuthCtor, androidpublisherFn;
-        try {
-            GoogleAuthCtor = require('google-auth-library').GoogleAuth;
-            androidpublisherFn = require('googleapis/build/src/apis/androidpublisher').androidpublisher;
-            if (typeof GoogleAuthCtor !== 'function' || typeof androidpublisherFn !== 'function') throw new Error('light load unavailable');
-        } catch (lightErr) {
-            console.warn('⚠️ Light Google API load failed (' + lightErr.message + '), loading full googleapis');
-            const { google } = require('googleapis');
-            GoogleAuthCtor = google.auth.GoogleAuth;
-            androidpublisherFn = google.androidpublisher.bind(google);
-        }
-        const auth = new GoogleAuthCtor({
-            credentials: playCreds,
-            scopes: ['https://www.googleapis.com/auth/androidpublisher']
-        });
-        androidPublisher = androidpublisherFn({ version: 'v3', auth });
-        console.log('✅ Google Play Developer API ready');
-    } else {
-        console.warn('⚠️ Play API not configured: PLAY_SERVICE_ACCOUNT missing');
-    }
-} catch (e) {
-    console.warn('⚠️ Play API not configured:', e.message);
-}
 const multer = require('multer');
 const fs = require('fs');
 const nacl = require('tweetnacl');
@@ -535,11 +505,6 @@ app.use((req, res, next) => {
 });
 
 // Payment package lists — must be declared BEFORE GET /api/config (it reads them on every request).
-// Must equal the applicationId of the APK/AAB published on Google Play (Play rejects "com.example.*").
-// Set PLAY_PACKAGE_NAME on the server when you change the applicationId.
-const PACKAGE_NAME = (process.env.PLAY_PACKAGE_NAME || 'com.zevorix.assistant').trim();
-// Apps that pay through Google Play (comma separated). Default: just PLAY_PACKAGE_NAME.
-const PLAY_PACKAGES = (process.env.PLAY_PACKAGE_NAMES || PACKAGE_NAME).split(',').map(x => x.trim()).filter(Boolean);
 const NOWPAYMENTS_PACKAGES = (process.env.NOWPAYMENTS_PACKAGE_NAMES || '').split(',').map(x => x.trim()).filter(Boolean);
 
 // ----------------------------------------------------------------------------
@@ -954,10 +919,9 @@ app.post('/api/admin/billing/reconcile-pending', async (req, res) => {
 // Cached server-side for 60 s; clients should not cache it (no-store).
 // ----------------------------------------------------------------------------
 app.get('/api/config', async (req, res) => {
-    // Optional ?package=<applicationId> adds which payment provider that app uses: { play, nowpayments }.
+    // Optional ?package=<applicationId> adds which payment provider that app uses: { nowpayments }.
     const pkg = typeof req.query.package === 'string' ? req.query.package.trim().slice(0, 150) : '';
     const providers = () => (pkg ? {
-        play: !!androidPublisher && PLAY_PACKAGES.includes(pkg),
         nowpayments: NOWPAYMENTS_PACKAGES.includes(pkg)
     } : {});
     try {
@@ -1007,7 +971,6 @@ class RateLimiter {
 const aiChatLimiter = new RateLimiter(30, 60_000, 'ai');
 const ttsLimiter    = new RateLimiter(90, 60_000, 'tts'); // the app sends one request per sentence
 const saveLimiter   = new RateLimiter(20, 60_000, 'save');
-const playLimiter   = new RateLimiter(10, 60_000, 'play');
 const reportLimiter = new RateLimiter(10, 60_000, 'report');
 const freeGlobalLimiter = new RateLimiter(FREE_GLOBAL_PER_MIN, 60_000, 'free-global');
 const freeIpLimiter     = new RateLimiter(FREE_IP_PER_MIN, 60_000, 'free-ip');
@@ -1075,7 +1038,7 @@ async function isSafeRemoteUrl(urlStr) {
 // ============================================================================
 // 6. Credits
 // ============================================================================
-async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
+async function deductCredits(licenseKey, deviceId, cost, type, prompt, minBalance = 0) {
     if (isFreeKey(licenseKey)) return { remaining: 0, jobId: null }; // free mode: nothing to charge, nothing to refund
     if (!firebaseReady) throw new Error('DB_NOT_READY');
     if (!Number.isInteger(cost) || cost < 1 || cost > 2000) throw new Error('INVALID_COST');
@@ -1096,10 +1059,22 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
         const data = doc.data();
         if (data.deviceId && data.deviceId !== deviceId) throw new Error('LICENSE_BOUND_TO_OTHER_DEVICE');
         const cur = data.credits || 0;
-        if (cur < cost) throw new Error('INSUFFICIENT_CREDITS');
+        // Debt from an underfunded reply is collected first (a top-up covers it automatically).
+        const debt = Math.max(0, Math.floor(Number(data.billingDebtPoints) || 0));
+        const plan = planCharge(cur, debt, cost, minBalance);
+        if (!plan.ok) {
+            // Not enough even for the debt: take what is there (returned, not thrown, so it is committed).
+            if (debt > 0 && cur > 0 && cur <= debt) {
+                tx.update(ref, { credits: admin.firestore.FieldValue.increment(-cur),
+                    billingDebtPoints: debt - cur });
+                return null;
+            }
+            throw new Error('INSUFFICIENT_CREDITS');
+        }
         tx.update(ref, {
             deviceId,
-            credits: admin.firestore.FieldValue.increment(-cost),
+            credits: admin.firestore.FieldValue.increment(-(cost + debt)),
+            ...(debt ? { billingDebtPoints: 0 } : {}),
             lastUsedAt: admin.firestore.FieldValue.serverTimestamp()
         });
         tx.set(jobRef, {
@@ -1110,8 +1085,9 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
             requestId: jobRef.id,
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         });
-        return cur - cost;
+        return cur - cost - debt;
     });
+    if (remaining === null) throw new Error('INSUFFICIENT_CREDITS');
     return { remaining, jobId: jobRef.id };
 }
 
@@ -1197,6 +1173,15 @@ function chatCreditCost(cost, provider, model) {
     const base = fam ? CLAUDE_BASE_CREDITS[fam] : MODEL_BASE_CREDITS[String(target).toLowerCase()];
     return Math.max(cost, base || cost);
 }
+// A chat is accepted only if the balance can pay for a long reply of the chosen model, so cheap
+// balances cannot start expensive replies. Cheap models stay at 1 point.
+const MIN_BALANCE_OUTPUT_TOKENS = Math.max(0, parseInt(process.env.MIN_BALANCE_OUTPUT_TOKENS || '', 10) || 8000);
+function chatMinBalance(provider, model) {
+    const p = modelPrice(targetModel(provider, model));
+    if (!p) return 0;
+    const usd = (4000 * p.in + MIN_BALANCE_OUTPUT_TOKENS * p.out) / 1e6;
+    return calculateBilling(usd, CREDIT_USD, BILLING_MARGIN_PERCENT).points;
+}
 // OpenRouter actual cost wins when supplied. Missing cost is unknown, never free;
 // non-OpenRouter providers retain the existing model-price fallback.
 function usageCredits(model, usage) {
@@ -1274,7 +1259,8 @@ async function settleOpenRouterJob({ jobId, licenseKey, provider, model, usage }
         const { extraTaken, refund, unpaidPoints, deductedPoints } = reconciliation;
         const netChange = extraTaken - refund;
         tx.update(licenseRef, { billingCarryUsd: accrued.carryUsd,
-            ...(netChange ? { credits: admin.firestore.FieldValue.increment(-netChange) } : {}) });
+            ...(netChange ? { credits: admin.firestore.FieldValue.increment(-netChange) } : {}),
+            ...(unpaidPoints ? { billingDebtPoints: admin.firestore.FieldValue.increment(unpaidPoints) } : {}) });
         const status = unpaidPoints > 0 ? 'underfunded' : 'settled';
         const record = {
             userId: userHash, deviceId: job.deviceId || null, licenseHash: userHash, requestId: jobId,
@@ -1333,7 +1319,8 @@ async function chargeExtraCredits(licenseKey, jobId, extra, info) {
         const doc = await tx.get(ref);
         if (!doc.exists) return 0;
         const take = Math.min(extra, Math.max(0, doc.data().credits || 0));
-        if (take > 0) tx.update(ref, { credits: admin.firestore.FieldValue.increment(-take) });
+        if (extra > 0) tx.update(ref, { credits: admin.firestore.FieldValue.increment(-take),
+            ...(extra > take ? { billingDebtPoints: admin.firestore.FieldValue.increment(extra - take) } : {}) });
         if (jobRef) tx.set(jobRef, { usage: info.usage, extraCredits: take, totalCredits: info.paid + take,
             extraCreditsSettled: true, extraCreditsSettledAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
         return take;
@@ -1667,10 +1654,13 @@ const ATTACHMENT_PROVIDERS = new Set(['gemini', 'claude']);
 function withAttachmentSupport(chain, attachments, freeOnly) {
     if (!Array.isArray(attachments) || attachments.length === 0) return chain;
     if (chain.length > 0 && chain[0].provider === 'mistral') return chain;   // moderation reads the text only
-    const capable = chain.filter(e => ATTACHMENT_PROVIDERS.has(e.provider));
+    // Only Gemini can hear: a request with audio must not fall through to a model that would drop it.
+    const hasAudio = attachments.some(a => a && String(a.mime || '').startsWith('audio/'));
+    const readers = hasAudio ? ['gemini'] : ['gemini', 'claude'];
+    const capable = chain.filter(e => ATTACHMENT_PROVIDERS.has(e.provider) && readers.includes(e.provider));
     if (capable.length > 0) return capable;
     const extra = [];
-    for (const p of ['gemini', 'claude']) {
+    for (const p of readers) {
         if (!providerHasKey(p)) continue;
         const pool = PROVIDER_MODELS[p].filter(m => !freeOnly || isFreeModel(p, m));
         for (const model of pool.slice(0, MAX_MODELS_PER_PROVIDER)) extra.push({ provider: p, model });
@@ -1801,6 +1791,8 @@ function toGeminiParts(messages, attachments) {
                 parts.push({ inline_data: { mime_type: a.mime, data: a.data } });
             } else if (a.mime === 'application/pdf') {
                 parts.push({ inline_data: { mime_type: 'application/pdf', data: a.data } });
+            } else if (a.mime && a.mime.startsWith('audio/')) {
+                parts.push({ inline_data: { mime_type: a.mime, data: a.data } });
             } else {
                 try {
                     const text = Buffer.from(a.data, 'base64').toString('utf8');
@@ -1922,6 +1914,7 @@ const APP_GUIDE = [
     'In plain chat you cannot press buttons or see the screen: explain the steps and never claim you performed them. If a feature is not listed here, say you are not sure instead of inventing it.'
 ].join('\n');
 
+const AUDIO_FORMATS = { 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/aac': 'aac', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a' };
 async function orRequest(provider, model, messages, systemPrompt, attachments, signal, stream, webSearch) {
     const modelId = await orModelId(provider, model);
     const maxTokens = provider === 'claude' ? 32000 : 8192;
@@ -1937,6 +1930,7 @@ async function orRequest(provider, model, messages, systemPrompt, attachments, s
         const url = `data:${a.mime};base64,${a.data}`;
         if (a.mime.startsWith('image/')) parts.push({ type: 'image_url', image_url: { url } });
         else if (a.mime === 'application/pdf') parts.push({ type: 'file', file: { filename: 'file.pdf', file_data: url } });
+        else if (a.mime.startsWith('audio/')) parts.push({ type: 'input_audio', input_audio: { data: a.data, format: AUDIO_FORMATS[a.mime] || 'mp3' } });
     }
     if (parts.length) {
         const last = msgs[msgs.length - 1];
@@ -2062,15 +2056,21 @@ const orVideoOpts = new AsyncLocalStorage();   // seconds + quality the user pai
 async function orVideo(prompt, image) {
     const vp = orVideoOpts.getStore() || { seconds: VIDEO_DEFAULT_SECONDS, quality: VIDEO_DEFAULT_QUALITY };
     if (vp.seconds > 15) throw new Error('openrouter video: max 15 seconds');   // fail and refund, never shorten
-    // Paid video from an image uses Wan; text-to-video stays on Gemini Omni.
-    const model = (image || vp.refs?.length) ? OR_AUDIO_VIDEO_MODEL : await orModelId('gemini', GEMINI_VIDEO_MODEL);
-    return orVideoChain([model, ...OR_VIDEO_EXTRA], { prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
+    // Gemini Omni is first for text, frames and references, so shots keep the same look and native sound.
+    // Omni stops at 10 s with references or an end frame: longer ones go to Wan as before.
+    const omniFits = !(vp.seconds > 10 && (vp.refs?.length || vp.last));
+    const draft = vp.quality === '360p';
+    if (draft && !omniFits) throw new Error('360p draft with references or an end frame: max 10 seconds');
+    const omni = omniFits ? [await orModelId('gemini', GEMINI_VIDEO_MODEL)] : [];
+    const backups = [...((image || vp.refs?.length) ? [OR_AUDIO_VIDEO_MODEL] : []), ...OR_VIDEO_EXTRA];
+    // A 360p draft never falls back: the other models would render (and bill) a more expensive clip.
+    return orVideoChain(draft ? omni : [...omni, ...backups], { prompt, resolution: orResolution(vp), duration: Math.max(3, vp.seconds),
         ...(vp.aspect ? { aspect_ratio: vp.aspect } : {}),
         ...(image ? { frame_images: [{ ...orImagePart(image), frame_type: 'first_frame' },
             ...(vp.last ? [{ ...orImagePart(vp.last), frame_type: 'last_frame' }] : [])] }
             : vp.refs?.length ? { input_references: vp.refs.map(orImagePart) } : {}) });
 }
-const orResolution = vp => vp.quality === '1080p' ? '1080p' : '720p';
+const orResolution = vp => ['360p', '1080p'].includes(vp.quality) ? vp.quality : '720p';
 const videoAspect = v => ['16:9', '9:16'].includes(v) ? v : undefined;
 const orImagePart = file => ({ type: 'image_url', image_url: { url: orDataUrl(file) } });
 const orDataUrl = (file, mime) => `data:${mime || file.mimetype};base64,${file.buffer.toString('base64')}`;
@@ -2079,7 +2079,11 @@ const orDataUrl = (file, mime) => `data:${mime || file.mimetype};base64,${file.b
 async function orEditVideo(file, prompt) {
     const vp = orVideoOpts.getStore() || { quality: VIDEO_DEFAULT_QUALITY };
     const mime = OMNI_VIDEO_MIMES.includes(file.mimetype) ? file.mimetype : 'video/mp4';
-    return orVideoChain([await orModelId('gemini', GEMINI_VIDEO_MODEL), 'bytedance/seedance-2.5'], { prompt, resolution: orResolution(vp),
+    const omni = await orModelId('gemini', GEMINI_VIDEO_MODEL);
+    const duration = vp.extend ? vp.seconds : vp.sourceSeconds;
+    // Extension has no backup: another model would edit the clip instead of continuing it.
+    return orVideoChain([omni, ...(vp.extend || vp.quality === '360p' ? [] : ['bytedance/seedance-2.5'])], { prompt, resolution: orResolution(vp),
+        ...(vp.extend ? { task: 'extend' } : {}), ...(duration ? { duration } : {}),
         input_references: [{ type: 'video_url', video_url: { url: orDataUrl(file, mime) } }] }, 180_000);
 }
 
@@ -2101,7 +2105,7 @@ async function orAudioVideo(prompt, image, audio, publicBase) {
     const expire = setTimeout(() => tempMedia.delete(id), OMNI_TIMEOUT_MS + 60_000);
     if (expire.unref) expire.unref();
     try {
-        return await orVideoChain([OR_AUDIO_VIDEO_MODEL, 'bytedance/seedance-2.5'], { prompt, resolution: orResolution(vp), duration: Math.max(2, vp.seconds),
+        return await orVideoChain([OR_AUDIO_VIDEO_MODEL, 'bytedance/seedance-2.5'], { prompt, resolution: vp.quality === '1080p' ? '1080p' : '720p', duration: Math.max(2, vp.seconds),
             input_references: [
                 ...(image ? [{ type: 'image_url', image_url: { url: orDataUrl(image) } }] : []),
                 { type: 'audio_url', audio_url: { url: `${publicBase}/tmp-media/${id}` } }
@@ -2623,8 +2627,7 @@ app.get('/', (req, res) => {
             tts: !!EdgeTTSLib || GEMINI_API_KEYS.length > 0 || !!OPENAI_API_KEY,
             rate_limited: true,
             circuit_no_loopback: true,
-            async_partial_refund: true,
-            play_billing: !!androidPublisher
+            async_partial_refund: true
         }
     });
 });
@@ -2685,7 +2688,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
     const chargedCost = chatCreditCost(cost, provider, requestedModel);
     let jobId = null;
     try {
-        const deduction = await deductCredits(licenseKey, deviceId, chargedCost, 'chat', String(messages[messages.length - 1].content || '').slice(0, 200));
+        const deduction = await deductCredits(licenseKey, deviceId, chargedCost, 'chat', String(messages[messages.length - 1].content || '').slice(0, 200), chatMinBalance(provider, requestedModel));
         jobId = deduction.jobId;
     } catch (e) {
         if (e.message === 'INSUFFICIENT_CREDITS') return res.status(402).json({ error: 'INSUFFICIENT_CREDITS' });
@@ -2854,7 +2857,7 @@ async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemP
 
     let jobId = null;
     try {
-        const d = await deductCredits(licenseKey, deviceId, chatCreditCost(cost, provider, requestedModel), 'chat', String(messages[messages.length - 1].content || '').slice(0, 200));
+        const d = await deductCredits(licenseKey, deviceId, chatCreditCost(cost, provider, requestedModel), 'chat', String(messages[messages.length - 1].content || '').slice(0, 200), chatMinBalance(provider, requestedModel));
         jobId = d.jobId;
     } catch (e) {
         if (e.message === 'INSUFFICIENT_CREDITS') return { ok: false, status: 402, body: { error: 'INSUFFICIENT_CREDITS' } };
@@ -4440,9 +4443,10 @@ try {
         for (const [k, v] of Object.entries(o)) VIDEO_BASE_PER_SEC[String(k).toLowerCase()] = Number(v);
     }
 } catch (_) {}
-delete VIDEO_BASE_PER_SEC['480p'];   // Omni renders 720p at minimum
+delete VIDEO_BASE_PER_SEC['480p'];   // Omni has 360p (draft), 720p, 1080p
 if (!Object.keys(VIDEO_BASE_PER_SEC).length) VIDEO_BASE_PER_SEC = { '720p': 9, '1080p': 14 };
-const VIDEO_QUALITY_ALIASES = { low: '720p', sd: '720p', standard: '720p', medium: '720p', hd: '720p', high: '1080p', fhd: '1080p', '1080': '1080p', '720': '720p', '480': '720p', '480p': '720p' };
+if (!VIDEO_BASE_PER_SEC['360p']) VIDEO_BASE_PER_SEC['360p'] = 3;   // cheap draft
+const VIDEO_QUALITY_ALIASES = { draft: '360p', '360': '360p', low: '720p', sd: '720p', standard: '720p', medium: '720p', hd: '720p', high: '1080p', fhd: '1080p', '1080': '1080p', '720': '720p', '480': '720p', '480p': '720p' };
 const VIDEO_MARGIN_PERCENT = process.env.VIDEO_MARGIN_PERCENT === undefined ? 15 : Math.max(0, Number(process.env.VIDEO_MARGIN_PERCENT) || 0);
 const VIDEO_MIN_SECONDS = Math.min(15, Math.max(1, parseInt(process.env.VIDEO_MIN_SECONDS || '', 10) || 2));
 const VIDEO_MAX_SECONDS = Math.min(15, Math.max(VIDEO_MIN_SECONDS, parseInt(process.env.VIDEO_MAX_SECONDS || '', 10) || 15));
@@ -4547,8 +4551,15 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
     if (!file) return res.status(400).json({ error: 'No video file uploaded' });
     if (prompt.length < 3 || prompt.length > 500) return res.status(400).json({ error: 'Invalid prompt' });
 
-    const vp = videoEditPricing(body);
+    // task=extend: "duration" is the added part (3-10 s) and only that is reserved. A plain edit keeps its full price,
+    // and sends the clip's own length because Omni requires a duration for an uploaded video.
+    const extend = body.task === 'extend';
+    const sourceSeconds = Math.ceil(Number(body.sourceSeconds)) || 0;
+    const vp = extend
+        ? { ...videoPricing({ quality: body.quality, duration: Math.min(10, Math.max(3, parseInt(body.duration, 10) || 5)) }), extend }
+        : { ...videoEditPricing(body), ...(sourceSeconds ? { sourceSeconds: Math.min(15, Math.max(3, sourceSeconds)) } : {}) };
     const cost = vp.cost;
+    if (extend && !OR_PAID) return res.status(503).json({ error: 'Video extension is not configured' });
     try {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
@@ -6591,143 +6602,8 @@ async function handleFailure(jobId, deviceId, type, reason, publicMessage) {
 }
 
 // ============================================================================
-// 16. Google Play Billing (consumable credit packs) + AI content reports
+// 16. AI content reports
 // ============================================================================
-let CREDITS_PRODUCTS = {
-    'credits_100': 40,
-    'credits_350': 120,
-    'credits_800': 260,
-    'credits_1800': 520
-};
-// Optional override: PLAY_CREDITS_PRODUCTS='{"credits_100":100,"credits_500":500}'
-try {
-    const o = JSON.parse(process.env.PLAY_CREDITS_PRODUCTS || 'null');
-    if (o && typeof o === 'object' && Object.values(o).every(n => Number.isInteger(n) && n > 0)) CREDITS_PRODUCTS = o;
-} catch (_) {}
-// (PACKAGE_NAME / PLAY_PACKAGES are now defined above GET /api/config so that route can use them.)
-
-// Non-fatal: the app also consumes the purchase, and an already-consumed item is fine.
-async function consumePlayPurchase(productId, purchaseToken, pkg = PACKAGE_NAME) {
-    try {
-        await androidPublisher.purchases.products.consume({
-            packageName: pkg, productId, token: purchaseToken
-        });
-        return true;
-    } catch (e) {
-        console.warn('[play] consume skipped:', e.message);
-        return false;
-    }
-}
-
-app.post('/api/play/credits', async (req, res) => {
-    if (!firebaseReady) return res.status(503).json({ error: 'DB not ready' });
-    if (!androidPublisher) return res.status(503).json({ error: 'Play API not configured' });
-
-    const { purchaseToken, productId, deviceId, licenseKey } = req.body || {};
-    // Which app is paying? Older app builds send no packageName -> the default package.
-    const rawPkg = (req.body || {}).packageName;
-    const pkg = (typeof rawPkg === 'string' && rawPkg.trim()) ? rawPkg.trim() : PACKAGE_NAME;
-    if (!PLAY_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'App does not use Google Play billing' });
-    if (typeof purchaseToken !== 'string' || purchaseToken.length < 10 || purchaseToken.length > 4096 ||
-        typeof productId !== 'string' || !isValidDeviceId(deviceId)) {
-        return res.status(400).json({ error: 'Invalid request' });
-    }
-    if (!Object.prototype.hasOwnProperty.call(CREDITS_PRODUCTS, productId)) {
-        return res.status(400).json({ error: 'Unknown product' });
-    }
-    const credits = CREDITS_PRODUCTS[productId];
-    if (!playLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
-
-    const tokenRef = db.collection('play_tokens').doc(
-        crypto.createHash('sha256').update(purchaseToken).digest('hex')
-    );
-
-    try {
-        // Idempotent retry: credits were already granted for this token (e.g. the response was lost).
-        const existing = await tokenRef.get();
-        if (existing.exists) {
-            const t = existing.data();
-            if (t.deviceId !== deviceId) return res.status(409).json({ error: 'Already processed' });
-            await consumePlayPurchase(t.productId, purchaseToken, t.packageName || pkg);
-            return res.json({ status: 'ok', duplicate: true, licenseKey: t.licenseKey, credits: 0 });
-        }
-
-        // Verify the purchase with Google
-        const purchase = await androidPublisher.purchases.products.get({
-            packageName: pkg, productId, token: purchaseToken
-        });
-        const pd = purchase.data;
-        if (pd.purchaseState !== 0) return res.status(400).json({ error: 'Purchase not completed' });
-        if (pd.consumptionState === 1) return res.status(409).json({ error: 'Already consumed' });
-
-        let grantedKey = null;
-        let remaining = 0;
-
-        await db.runTransaction(async (tx) => {
-            grantedKey = null; remaining = 0;   // the transaction function may be retried
-            const tokDoc = await tx.get(tokenRef);
-            if (tokDoc.exists) throw new Error('ALREADY_PROCESSED');
-
-            // 1) the license the app already uses (if it is valid and not bound to another device)
-            let licRef = null, cur = 0;
-            if (typeof licenseKey === 'string' && isValidLicenseKey(licenseKey)) {
-                const ref = db.collection('licenses').doc(licenseKey);
-                const snap = await tx.get(ref);
-                if (snap.exists) {
-                    const d = snap.data();
-                    if (!d.deviceId || d.deviceId === deviceId) { licRef = ref; cur = d.credits || 0; }
-                }
-            }
-            // 2) otherwise any license already bound to this device
-            if (!licRef) {
-                const snap = await tx.get(db.collection('licenses').where('deviceId', '==', deviceId).limit(1));
-                if (!snap.empty) { licRef = snap.docs[0].ref; cur = snap.docs[0].data().credits || 0; }
-            }
-
-            if (licRef) {
-                tx.update(licRef, {
-                    deviceId,
-                    credits: admin.firestore.FieldValue.increment(credits),
-                    lastPurchaseAt: admin.firestore.FieldValue.serverTimestamp()
-                });
-                grantedKey = licRef.id;
-                remaining = cur + credits;
-            } else {
-                // 3) new signed license (retry on the unlikely key collision)
-                let candidate = null;
-                for (let i = 0; i < 5; i++) {
-                    const key = generateLicenseKey();
-                    const check = await tx.get(db.collection('licenses').doc(key));
-                    if (!check.exists) { candidate = key; break; }
-                }
-                if (!candidate) throw new Error('LICENSE_GEN_COLLISION');
-                tx.create(db.collection('licenses').doc(candidate), {
-                    deviceId,
-                    credits,
-                    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-                    lastPurchaseAt: admin.firestore.FieldValue.serverTimestamp()
-                });
-                grantedKey = candidate;
-                remaining = credits;
-            }
-
-            tx.create(tokenRef, {
-                deviceId, productId, credits, licenseKey: grantedKey, packageName: pkg,
-                createdAt: admin.firestore.FieldValue.serverTimestamp()
-            });
-        });
-
-        await consumePlayPurchase(productId, purchaseToken, pkg);
-        console.log(`💳 Play credits +${credits} (${productId}) device=${deviceId}`);
-        return res.json({ status: 'ok', licenseKey: grantedKey, credits, remaining });
-    } catch (e) {
-        if (e.message === 'ALREADY_PROCESSED') return res.status(409).json({ error: 'Already processed' });
-        const code = Number(e.code || (e.response && e.response.status));
-        if ([400, 404, 410].includes(code)) return res.status(400).json({ error: 'Invalid purchase' });
-        console.error('Play credits error:', e.message);
-        return res.status(502).json({ error: 'Verification failed' });
-    }
-});
 
 // ============================================================================
 // 16c. NOWPayments (crypto) — ONLY for the apps listed in NOWPAYMENTS_PACKAGE_NAMES
@@ -6781,10 +6657,8 @@ async function mapsAccessOk(deviceId) {
     }
 }
 
-console.log(`💳 Payments: Play=[${PLAY_PACKAGES.join(', ')}] ${androidPublisher ? '✓' : '✗'} | NOWPayments=[${NOWPAYMENTS_PACKAGES.join(', ') || 'none'}] ` +
+console.log(`💳 Payments: NOWPayments=[${NOWPAYMENTS_PACKAGES.join(', ') || 'none'}] ` +
     `key=${NOWPAYMENTS_API_KEY ? '✓' : '✗'} ipn=${NOWPAYMENTS_IPN_SECRETS.length} packs=${Object.keys(NOWPAYMENTS_PACKS).length}`);
-NOWPAYMENTS_PACKAGES.filter(x => PLAY_PACKAGES.includes(x)).forEach(x =>
-    console.warn(`⚠️ ${x} is listed under BOTH Play and NOWPayments — each app should use only one.`));
 
 // Subscription state for the app's top card and the lock icons.
 const mapsStatusLimiter = new RateLimiter(30, 60_000, 'maps-status');
@@ -8016,7 +7890,7 @@ app.get('/privacy', (req, res) => {
         '<li><b>محتوى الطلبات:</b> النصوص والصور والصوت التي ترسلها إلى المساعد تُرسَل إلى خوادمنا ثم إلى مزوّدي الذكاء الاصطناعي (Google Gemini وOpenAI وAnthropic حسب المحرك) لتوليد الرد. لا ترسل معلومات حساسة.</li>' +
         '<li><b>الردود مُنشأة بالذكاء الاصطناعي</b> وقد تحتوي أخطاء. يمكنك الإبلاغ عن أي رد من داخل التطبيق.</li>' +
         '<li><b>المعرّفات:</b> معرّف الجهاز ومفتاح الترخيص ورصيد النقاط لربط مشترياتك بجهازك.</li>' +
-        '<li><b>المشتريات:</b> تتم عبر Google Play أو عبر NOWPayments (عملات رقمية) حسب نسخة التطبيق؛ نحتفظ برقم عملية الشراء أو رمزها ومعرّف المنتج وحالة الدفع لتفعيل مشترياتك ومنع الاحتيال. لا نرى بيانات بطاقتك أو مفاتيح محفظتك.</li>' +
+        '<li><b>المشتريات:</b> تتم عبر NOWPayments (عملات رقمية)؛ نحتفظ برقم عملية الشراء ومعرّف المنتج وحالة الدفع لتفعيل مشترياتك ومنع الاحتيال. لا نرى بيانات بطاقتك أو مفاتيح محفظتك.</li>' +
         '<li><b>الوسائط المولَّدة:</b> الفيديو والموسيقى والصور التي تطلب توليدها تُحفظ مرتبطة بمعرّف جهازك لتسليمها لك.</li>' +
         '<li><b>الإشعارات:</b> نستخدم Firebase Cloud Messaging لإعلامك باكتمال المهام.</li>' +
         '<li><b>البلاغات والدوائر المحفوظة:</b> البلاغات التي ترسلها، والدوائر التي تحفظها لمشاركتها بكود.</li></ul>' +
@@ -8030,7 +7904,7 @@ app.get('/privacy', (req, res) => {
         '<li><b>Request content:</b> text, images and audio you send to the assistant are sent to our servers and then to AI providers (Google Gemini, OpenAI, Anthropic, depending on the engine) to produce a reply. Do not send sensitive information.</li>' +
         '<li><b>Replies are AI-generated</b> and may contain mistakes. You can report any reply inside the app.</li>' +
         '<li><b>Identifiers:</b> device ID, license key and credit balance, to tie your purchases to your device.</li>' +
-        '<li><b>Purchases:</b> handled by Google Play or by NOWPayments (cryptocurrency), depending on the app version; we keep the order ID or purchase token, product ID and payment status to activate your purchase and prevent fraud. We never see your card details or wallet keys.</li>' +
+        '<li><b>Purchases:</b> handled by NOWPayments (cryptocurrency); we keep the order ID, product ID and payment status to activate your purchase and prevent fraud. We never see your card details or wallet keys.</li>' +
         '<li><b>Generated media:</b> videos, music and images you request are stored against your device ID so we can deliver them.</li>' +
         '<li><b>Notifications:</b> Firebase Cloud Messaging tells you when jobs finish.</li>' +
         '<li><b>Reports and saved circuits:</b> reports you submit and circuits you save to share by code.</li></ul>' +
