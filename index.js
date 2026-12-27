@@ -9582,7 +9582,7 @@ function appBuilderRefund(job, why) {
 // License key + device of the app that owns the job (status / download are only for the app that started it).
 function appBuilderOwnerOk(job, licenseKey, deviceId) {
     if (!job) return false;
-    return safeEqual(job.deviceId, deviceId) && safeEqual(job.ownerKey, licenseKey);
+    return safeEqual(job.deviceId, deviceId) && (safeEqual(job.ownerKey, licenseKey) || safeEqual(job.clientKey, licenseKey));
 }
 
 function appBuilderClean(v, max) {
@@ -9659,6 +9659,7 @@ app.post('/api/appbuilder/build', async (req, res) => {
         // internal bookkeeping (never sent to GitHub)
         deviceId,
         ownerKey: licenseKey,
+        clientKey: b._realLicenseKey || licenseKey,   // the key the app sent, before the free-mode gate replaced it
         creditJobId,
         releaseTrial,
         refunded: false
