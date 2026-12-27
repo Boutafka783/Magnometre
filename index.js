@@ -10023,7 +10023,7 @@ app.post('/api/appbuilder/gh/result/:jobId', express.raw({ type: '*/*', limit: '
         job.errorText = null;
         job.status = 'ok';
     } else {
-        job.errorText = (body.toString('utf8') || 'build failed').slice(0, 20_000);
+        job.errorText = (body.toString('utf8') || 'build failed').slice(-20_000);
         job.resultBuffer = null;
         job.status = 'failed';
         appBuilderRefund(job, 'appbuilder build failed');
