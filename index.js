@@ -446,6 +446,66 @@ function orKey() {
 }
 
 
+/* IDEMPOTENCY_START */
+// One X-Request-Id = one execution on BOTH servers (shared Firestore), so a failover retry is never charged twice.
+// A duplicate gets the stored answer of the first run; a failed run (status >= 400) frees the id again.
+const IDEM_PATHS = /^\/api\/(ai\/|agent\/step|generate-|edit-|translate-video|appbuilder\/build|esp32\/(ai|compile)$|github-build\/(generate|review)|site\/deploy)/;
+const IDEM_MAX_BYTES = 12 * 1024 * 1024;
+const IDEM_WAIT_MS = 90_000, IDEM_POLL_MS = 2000;
+app.use(async (req, res, next) => {
+    const rid = req.get('x-request-id');
+    if (req.method !== 'POST' || !db || !IDEM_PATHS.test(req.path) || !/^[A-Za-z0-9-]{16,64}$/.test(rid || '')) return next();
+    const id = crypto.createHash('sha256').update(`${req.path}|${rid}`).digest('hex');
+    const ref = db.collection('request_ids').doc(id);
+    const started = Date.now();
+    let owner = false;
+    for (;;) {
+        try {
+            await ref.create({ state: 'pending', createdAt: Date.now(), expireAt: new Date(Date.now() + 60 * 60_000) });
+            owner = true;
+            break;   // first time: run it
+        } catch (e) {
+            if (e.code !== 6) { console.warn('[idempotency] claim failed:', e.message); return next(); }   // 6 = ALREADY_EXISTS
+        }
+        try {
+            const snap = await ref.get();
+            if (!snap.exists) continue;   // the first run failed: claim it again
+            if (snap.data().state === 'done') {
+                const saved = await sjGet('idem', id);
+                if (!saved) break;
+                res.status(saved.meta.status).set('Content-Type', saved.meta.type).set('X-Replayed', '1');
+                return res.end(saved.buf);
+            }
+        } catch (e) { console.warn('[idempotency] read failed:', e.message); break; }
+        if (Date.now() - started >= IDEM_WAIT_MS) break;
+        await new Promise(r => setTimeout(r, IDEM_POLL_MS));
+    }
+    if (!owner) return res.status(409).json({ error: 'DUPLICATE_REQUEST' });   // running or done elsewhere: never twice
+    // Keep a copy of the answer. res.end is still called when the app has already hung up.
+    const chunks = [];
+    let size = 0;
+    const keep = (c, enc) => {
+        if (!c || typeof c === 'function') return;
+        const b = Buffer.isBuffer(c) || c instanceof Uint8Array ? Buffer.from(c) : Buffer.from(String(c), typeof enc === 'string' ? enc : 'utf8');
+        size += b.length;
+        if (size <= IDEM_MAX_BYTES) chunks.push(b);
+    };
+    const write = res.write.bind(res), end = res.end.bind(res);
+    res.write = (c, enc, cb) => { keep(c, enc); return write(c, enc, cb); };
+    res.end = (c, enc, cb) => {
+        keep(c, enc);
+        const status = res.statusCode, type = String(res.getHeader('content-type') || 'application/json');
+        (async () => {
+            if (status >= 400) return ref.delete();
+            const stored = size <= IDEM_MAX_BYTES && await sjPut('idem', id, { status, type }, Buffer.concat(chunks));
+            await ref.set({ state: stored ? 'done' : 'ran', expireAt: new Date(Date.now() + 60 * 60_000) });
+        })().catch(e => console.warn('[idempotency] save failed:', e.message));
+        return end(c, enc, cb);
+    };
+    next();
+});
+/* IDEMPOTENCY_END */
+
 // Diagnostics: every rejected API request (4xx/5xx) leaves one line in the logs with the error code the app got,
 // e.g. "[req] POST /api/ai/browse -> 402 PAYMENT_REQUIRED:paid_model". Without this, silent rejections are invisible.
 app.use((req, res, next) => {
