@@ -2988,7 +2988,9 @@ app.post('/api/ai/chat', async (req, res) => {
         // Do not enable Gemini native grounding here as well (that would duplicate search
         // and would prevent non-Gemini providers from answering).
         webSearch: false,
-        allowModeration: true   // plain chat: the user may pick Mistral Moderation 2 (other features never use it)
+        allowModeration: true,  // plain chat: the user may pick Mistral Moderation 2 (other features never use it)
+        // ZV-EXPECT-JSON: set by the workshops for design requests; an unreadable design is not charged.
+        validate: body.expectJson === true ? hasJsonObject : null
     });
 
     if (webSources && result.ok && result.body) result.body.sources = webSources;
@@ -8358,7 +8360,7 @@ app.post('/api/ai/lab', async (req, res) => {
             attachments: [],
             cost: 1,
             budget: LAB_AI_BUDGET,
-            validate: (t) => labReplyUsable(mode, t)
+            validate: (t) => labReplyUsable(mode, t) && (b.expectJson !== true || hasJsonObject(t))
         });
 
         if (!result.ok) return res.status(result.status).json(result.body);
