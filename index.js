@@ -412,6 +412,8 @@ app.use(async (req, res, next) => {
             const doc = await db.collection('licenses').doc(key).get();
             const d = doc.exists ? doc.data() : null;
             ok = !!d && (d.credits || 0) > 0 && (!d.deviceId || d.deviceId === b.deviceId);
+            // TWO_TIERS: a license of this device with no points left is served as a free user.
+            if (d && !((d.credits || 0) > 0) && (!d.deviceId || d.deviceId === b.deviceId)) dropToFreeTier(req, res);
         }
     } catch (e) { console.warn('[openrouter] license check:', e.message); }
     // OR_ONLY_V3: licensed AI requests are charged to the license instead of being treated as free.
@@ -419,6 +421,23 @@ app.use(async (req, res, next) => {
         /^\/api\/(ai\/|agent\/|tts|generate-|edit-|esp32\/compile|appbuilder\/build|site\/deploy)/.test(req.path)) req.body.licenseKey = req.body._realLicenseKey;
     orLicense.run(ok, next);
 });
+// TWO_TIERS: points used up -> back to the free tier automatically (free models + daily limits).
+// Paid-only features (video edit, image edit, ...) are not in FREE_MODE_ROUTES and still answer "payment required".
+function dropToFreeTier(req, res) {
+    res.set('X-Account-Mode', 'free');
+    const b = req.body;
+    if (!FREE_MODE_ROUTES.has(req.path) || b.licenseKey !== FREE_MODE_KEY) return;
+    delete b._realLicenseKey;
+    if (req.path === '/api/ai/image') { delete b.imageModel; delete b.model; return; }
+    // A paid model left selected in the app would block the free user: fall back to the free chain.
+    const sel = resolveSelection({ provider: b.provider, providers: b.providers, model: b.model, models: b.models });
+    const chosen = sel.primary && (pickModel(sel.primary, sel.models) || PROVIDER_MODELS[sel.primary]?.[0]);
+    if (sel.primary && !isFreeModel(sel.primary, chosen)) {
+        b.provider = 'gemini';
+        delete b.model; delete b.models; delete b.providers;
+        b.fallback = true;
+    }
+}
 // Licensed requests with credits use OpenRouter only; everything else uses the direct provider keys.
 function orOnly() { return !!OR_PAID && orLicense.getStore() === true; }
 function orKey() {
@@ -1035,7 +1054,7 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
 //      and any amount above what was already charged is deducted (never more than the balance).
 // Tune everything from Render (no code change):
 //   CREDIT_USD             what ONE credit earns you, net of payment fees (default 0.10: $10 NOWPayments pack for 100 credits (before payment fees))
-//   BILLING_MARGIN_PERCENT profit margin on the API cost (default 30; CLAUDE_MARGIN_PERCENT remains a legacy fallback)
+//   BILLING_MARGIN_PERCENT profit margin on the API cost (default 40; CLAUDE_MARGIN_PERCENT remains a legacy fallback)
 //   CLAUDE_PRICES          JSON, USD per million tokens, e.g. {"sonnet":{"in":2,"out":10},"opus":{"in":4,"out":20}}
 //   CLAUDE_BASE_CREDITS    JSON, e.g. {"haiku":1,"sonnet":1,"opus":1,"fable":2}
 //   MODEL_PRICES / MODEL_BASE_CREDITS   same idea for the other providers, keyed by exact model id (defaults: see OTHER_PRICES)
@@ -1044,7 +1063,7 @@ async function deductCredits(licenseKey, deviceId, cost, type, prompt) {
 const CREDIT_USD = Math.max(0.0001, Number(process.env.CREDIT_USD) || 0.10);
 const BILLING_MARGIN_PERCENT = process.env.BILLING_MARGIN_PERCENT !== undefined
     ? Math.max(0, Number(process.env.BILLING_MARGIN_PERCENT) || 0)
-    : (process.env.CLAUDE_MARGIN_PERCENT !== undefined ? Math.max(0, Number(process.env.CLAUDE_MARGIN_PERCENT) || 0) : 30);
+    : (process.env.CLAUDE_MARGIN_PERCENT !== undefined ? Math.max(0, Number(process.env.CLAUDE_MARGIN_PERCENT) || 0) : 40);
 const CLAUDE_MARGIN_PERCENT = BILLING_MARGIN_PERCENT; // backward-compatible internal alias
 let CLAUDE_PRICES = { haiku: { in: 0.5, out: 2.5 }, sonnet: { in: 2, out: 10 }, opus: { in: 4, out: 20 }, fable: { in: 10, out: 50 } };
 let CLAUDE_BASE_CREDITS = { haiku: 1, sonnet: 1, opus: 1, fable: 2 };
@@ -2559,7 +2578,9 @@ app.post('/api/balance', async (req, res) => {
         if (!doc.exists) return res.status(404).json({ error: 'License not found' });
         const data = doc.data();
         if (data.deviceId && data.deviceId !== deviceId) return res.status(403).json({ error: 'License used on another device' });
-        res.json({ credits: data.credits || 0 });
+        const credits = data.credits || 0;
+        // points = sale value in USD: $10 of OpenRouter usage + 40% margin = 14 points = 140 credits.
+        res.json({ credits, points: Math.round(credits * CREDIT_USD * 100) / 100, mode: credits > 0 ? 'licensed' : 'free' });
     } catch (e) { res.status(500).json({ error: 'Internal error' }); }
 });
 
