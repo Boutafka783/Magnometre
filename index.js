@@ -15,7 +15,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const admin = require('firebase-admin');
-const { normalizeUsage, calculateBilling, utcDayMonth, planCharge } = require('./billing_core');
+const { normalizeUsage, calculateBilling, utcDayMonth, planCharge, estimatePoints } = require('./billing_core');
 
 const multer = require('multer');
 const fs = require('fs');
@@ -32,6 +32,8 @@ const app = express();
 app.set('trust proxy', 1);
 app.get('/health', (req, res) => res.status(200).send('ok'));
 app.use(express.json({ limit: '25mb' }));
+// Browser builder is independent: apps and sites are built only on the user's own accounts.
+app.use(['/api/appbuilder', '/api/site/deploy'], (req, res) => res.status(410).json({ error: 'REMOVED' }));
 
 const upload = multer({
     storage: multer.memoryStorage(),
@@ -344,7 +346,7 @@ async function getPaymentEnabledForPackage(pkg) {
 const isFreeKey = (k) => k === FREE_MODE_KEY && !paymentEnabledCache;
 const isAcceptedKey = (k) => isFreeKey(k) || isValidLicenseKey(k);
 const FREE_MODE_ROUTES = new Set([
-    '/api/ai/chat', '/api/ai/chat/stream', '/api/agent/step', '/api/ai/image', '/api/ai/image-edit', '/api/ai/tts', '/api/ai/stt', '/api/ai/circuit', '/api/ai/lab', '/api/esp32/compile', '/api/esp32/ai', '/api/appbuilder/build', '/api/site/deploy',
+    '/api/ai/chat', '/api/ai/chat/stream', '/api/agent/step', '/api/ai/image', '/api/ai/image-edit', '/api/ai/tts', '/api/ai/stt', '/api/ai/circuit', '/api/ai/lab', '/api/estimate', '/api/esp32/compile', '/api/esp32/ai', '/api/appbuilder/build', '/api/site/deploy',
     '/api/ai/search',   // web search: free (Gemini free models + Google Search grounding)
     '/api/ai/browse'    // link reading: free (fetch URL + Gemini free models)
 ]);
@@ -2659,6 +2661,31 @@ app.post('/api/balance', async (req, res) => {
     } catch (e) { res.status(500).json({ error: 'Internal error' }); }
 });
 
+// ZV-ESTIMATE V1: approximate points of a task, asked by the app before it runs. No model call, nothing is charged.
+// Same gate, model selection and prices as handleChatCore.
+app.post('/api/estimate', async (req, res) => {
+    const b = req.body || {};
+    if (!isValidDeviceId(b.deviceId) || !isAcceptedKey(b.licenseKey)) return res.status(400).json({ error: 'Invalid request' });
+    try {
+        const gate = applyPaidModelGate({ licenseKey: b.licenseKey, realKey: b._realLicenseKey, provider: b.provider,
+            providers: b.providers, model: b.model, models: b.models, fallback: b.fallback });
+        if (gate.error) return res.json({ paidRequired: true, model: gate.error.model });
+        if (isFreeKey(gate.licenseKey)) return res.json({ free: true });
+        const sel = resolveSelection({ provider: gate.provider, providers: gate.providers, model: b.model, models: b.models });
+        const list = sel.primary ? PROVIDER_MODELS[sel.primary] : null;
+        const model = list ? (pickModel(sel.primary, sel.models) || list[0]) : null;
+        const price = modelPrice(model);
+        if (!price) return res.json({ unknown: true, model });
+        const balance = await peekLicenseCredits(gate.licenseKey, b.deviceId);
+        const estimate = estimatePoints({ price, inputChars: b.chars, kind: b.kind, rounds: b.rounds,
+            creditUsd: CREDIT_USD, marginPercent: BILLING_MARGIN_PERCENT });
+        return res.json({ ...estimate, balance, minBalance: Math.max(1, chatMinBalance(sel.primary, model)), model });
+    } catch (e) {
+        console.error('[estimate] failed:', e.message);
+        return res.status(500).json({ error: 'estimate failed' });
+    }
+});
+
 // ============================================================================
 // 9. AI Chat — Streaming (SSE)
 // ============================================================================
@@ -2837,7 +2864,7 @@ app.post('/api/ai/chat/stream', async (req, res) => {
 // ============================================================================
 // v8: extract the chat core so /api/ai/circuit can call it directly instead
 //     of looping back through HTTP. Saves ~50-200ms per circuit request.
-async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemPrompt, provider, providers, model: requestedModel, attachments, cost, models, fallback, ip, webSearch = false, allowModeration = false, budget = null }) { 
+async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemPrompt, provider, providers, model: requestedModel, attachments, cost, models, fallback, ip, webSearch = false, allowModeration = false, budget = null, validate = null }) { 
     // Reply in the language of the latest user message (including dialects); only text behavior changes.
     const languagePolicy = 'LANGUAGE POLICY: Reply in the same language as the latest user message. Detect it naturally, including dialects and mixed-language messages, and use that language for the entire response unless the user explicitly requests another language or an active persona/task specifically requires a different language. Do not force Arabic or English. Keep the selected voice unchanged; this policy affects response text only. If the user switches language, switch with them.';
     systemPrompt = (systemPrompt ? systemPrompt + '\n\n' : '') + languagePolicy;
@@ -2892,6 +2919,14 @@ async function handleChatCore({ licenseKey, realKey, deviceId, messages, systemP
             const result = await callOne(p, model, messages, systemPrompt || '', attachments || [], webSearch, timeoutMs);
             markModelOk(p, model);
             const latencyMs = Date.now() - started;
+            // ZV-NOCHARGE-INVALID: a reply the caller cannot use is dropped and the reserved points go back.
+            // Checked before settlement, because a settled job can no longer be refunded.
+            if (validate && !validate(String(result.text || '').trim())) {
+                console.warn(`[invalid-reply] ${p}/${model}, not charged: ${JSON.stringify(String(result.text || '').slice(0, 300))}`);
+                try { await failJob(jobId, 'invalid model output'); }
+                catch (e) { console.error('[billing] refund failed:', jobId, e.message); }
+                return { ok: false, status: 422, body: { error: 'model did not return a usable reply', charged: false } };
+            }
             if (jobId) db.collection('jobs').doc(jobId).update({
                 status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp(),
                 provider: result.provider, model: result.model, latencyMs
@@ -8140,6 +8175,21 @@ function extractCircuitJson(text) {
     return null;
 }
 
+// Modes whose reply the app parses as JSON. The check is at least as lenient as the pages' own parser.
+const CIRCUIT_JSON_MODES = new Set(['generate_mechanical', 'agent', 'agent_ops', 'agent_mechanical']);
+function hasJsonObject(text) {
+    const s = String(text || '');
+    const whole = s.slice(s.indexOf('{'), s.lastIndexOf('}') + 1);
+    return [whole, ...circuitJsonCandidates(s)].some(c => {
+        try { const o = JSON.parse(c); return !!o && typeof o === 'object' && !Array.isArray(o); } catch (_) { return false; }
+    });
+}
+function circuitReplyUsable(mode, text) {
+    if (mode === 'generate' || mode === 'fix') return !!extractCircuitJson(text);
+    if (CIRCUIT_JSON_MODES.has(mode)) return hasJsonObject(text);
+    return !!text;
+}
+
 app.post('/api/ai/circuit', async (req, res) => {
     try {
         const b = req.body || {};
@@ -8166,7 +8216,8 @@ app.post('/api/ai/circuit', async (req, res) => {
             fallback: b.fallback,
             attachments: [],
             cost: 1,
-            budget: LAB_AI_BUDGET
+            budget: LAB_AI_BUDGET,
+            validate: (t) => circuitReplyUsable(mode, t)
         });
 
         if (!result.ok) return res.status(result.status).json(result.body);
@@ -8272,6 +8323,12 @@ function extractLabJson(text) {
     } catch (_) { return null; }
 }
 
+function labReplyUsable(mode, text) {
+    if (mode !== 'generate' && mode !== 'fix' && mode !== 'build') return !!text;
+    const obj = extractLabJson(text);
+    return !!obj && (mode !== 'build' || typeof obj.action === 'string');
+}
+
 app.post('/api/ai/lab', async (req, res) => {
     try {
         const b = req.body || {};
@@ -8300,7 +8357,8 @@ app.post('/api/ai/lab', async (req, res) => {
             fallback: b.fallback,
             attachments: [],
             cost: 1,
-            budget: LAB_AI_BUDGET
+            budget: LAB_AI_BUDGET,
+            validate: (t) => labReplyUsable(mode, t)
         });
 
         if (!result.ok) return res.status(result.status).json(result.body);
