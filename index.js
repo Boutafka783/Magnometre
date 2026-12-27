@@ -31,6 +31,15 @@ const app = express();
 // This makes req.ip safe even if the client sends a fake X-Forwarded-For header.
 app.set('trust proxy', 1);
 app.get('/health', (req, res) => res.status(200).send('ok'));
+// ZV-PROXY-IP: the website's proxy passes the visitor's IP, trusted only with the shared PROXY_SECRET.
+const PROXY_SECRET = Buffer.from((process.env.PROXY_SECRET || '').trim());
+app.use((req, _res, next) => {
+    const got = Buffer.from(String(req.headers['x-proxy-secret'] || ''));
+    const ip = String(req.headers['x-proxy-client-ip'] || '').trim();
+    if (PROXY_SECRET.length >= 16 && got.length === PROXY_SECRET.length && require('crypto').timingSafeEqual(got, PROXY_SECRET)
+        && /^[0-9a-fA-F.:]{3,45}$/.test(ip)) Object.defineProperty(req, 'ip', { value: ip, configurable: true });
+    next();
+});
 app.use(express.json({ limit: '25mb' }));
 // Browser builder is independent: apps and sites are built only on the user's own accounts.
 app.use(['/api/appbuilder', '/api/site/deploy'], (req, res) => res.status(410).json({ error: 'REMOVED' }));

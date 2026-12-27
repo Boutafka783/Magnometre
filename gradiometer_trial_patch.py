@@ -140,3 +140,71 @@ print(">> Trial limit applied: 1 hour of Bluetooth per day until licensed.")
 sub(os.path.join(P, "pro/ProScreen.kt"),
     "if (locked == true) {\n                    Button(",
     "if (locked != null && until <= System.currentTimeMillis()) {\n                    Button(")
+
+# ---- ربط الموقع: زر في شاشة Pro يولّد رمزاً يدخله المستخدم في موقع Gradiometer ----
+PRO_DIR = os.path.join(ROOT, "app/src/main/java/io/mycompany/gradiometer/pro")
+KT = '''package io.mycompany.gradiometer.pro
+
+import android.provider.Settings
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import io.mycompany.gradiometer.i18n.AppLanguage
+import io.mycompany.gradiometer.billing.BillingConfig
+import io.mycompany.gradiometer.net.ServerBases
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+@Composable
+fun WebLinkButton() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var message by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    fun t(ar: String, en: String) = if (AppLanguage.english) en else ar
+    OutlinedButton(enabled = !busy, onClick = {
+        busy = true
+        scope.launch {
+            @Suppress("HardwareIds")
+            val id = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+            val (status, body) = withContext(Dispatchers.IO) {
+                runCatching {
+                    val c = URL(ServerBases.healthy() + "/api/maps/pair/create").openConnection() as HttpURLConnection
+                    try {
+                        c.requestMethod = "POST"
+                        c.connectTimeout = 10_000
+                        c.readTimeout = 40_000
+                        c.doOutput = true
+                        c.setRequestProperty("Content-Type", "application/json")
+                        c.outputStream.use { it.write(JSONObject().put("deviceId", id).put("pkg", BillingConfig.PACKAGE_NAME).toString().toByteArray()) }
+                        val code = c.responseCode
+                        code to if (code == 200) c.inputStream.bufferedReader().use { it.readText() } else ""
+                    } finally { c.disconnect() }
+                }.getOrDefault(-1 to "")
+            }
+            val code = if (status == 200) runCatching { JSONObject(body).getString("code") }.getOrNull() else null
+            message = when {
+                code != null -> t("رمز الربط (10 دقائق): ", "Link code (10 minutes): ") + code
+                status == 404 -> t("لا يوجد اشتراك فعّال لهذا الهاتف", "No active subscription on this phone")
+                else -> t("تعذر إنشاء الرمز", "Could not create a code")
+            }
+            busy = false
+        }
+    }) { Text(t("ربط الموقع برمز", "Link the website")) }
+    if (message.isNotEmpty()) SelectionContainer { Text(message) }
+}
+'''
+screen = os.path.join(PRO_DIR, "ProScreen.kt")
+s = open(screen, encoding="utf-8").read()
+A = 'Text("⭐ Pro", style = MaterialTheme.typography.headlineSmall)\n'
+if s.count(A) != 1:
+    sys.exit("gradiometer_trial_patch: anchor not found")
+open(screen, "w", encoding="utf-8").write(s.replace(A, A + "        WebLinkButton()\n"))
+open(os.path.join(PRO_DIR, "WebLink.kt"), "w", encoding="utf-8").write(KT)
+print(">> Website link button added")
