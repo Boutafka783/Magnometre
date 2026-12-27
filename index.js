@@ -422,7 +422,7 @@ function orKey() {
 /* IDEMPOTENCY_START */
 // One X-Request-Id = one execution on BOTH servers (shared Firestore), so a failover retry is never charged twice.
 // A duplicate gets the stored answer of the first run; a failed run (status >= 400) frees the id again.
-const IDEM_PATHS = /^\/api\/(ai\/|agent\/step|generate-|edit-|translate-video|appbuilder\/build|esp32\/(ai|compile)$|github-build\/(generate|review)|site\/deploy)/;
+const IDEM_PATHS = /^\/api\/(ai\/|agent\/step|generate-|edit-|translate-video|appbuilder\/build|esp32\/(ai|compile)$|studio\/|gradiometer\/help|github-build\/(generate|review)|site\/deploy)/;
 const IDEM_MAX_BYTES = 12 * 1024 * 1024;
 const IDEM_WAIT_MS = 90_000, IDEM_POLL_MS = 2000;
 app.use(async (req, res, next) => {
@@ -5020,7 +5020,7 @@ async function runTranslateJob(j) {
         url, prompt: label, createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
     if (jobId) await db.collection('jobs').doc(jobId).update({
-        status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
+        status: 'completed', videoUrl: url, completedAt: admin.firestore.FieldValue.serverTimestamp()
     }).catch(() => {});
     if (jobId && spent.length) await settleSpent(jobId, licenseKey, spent)
         .catch(e => console.error('[billing] translate settlement failed:', String(e.message || '').slice(0, 160)));
