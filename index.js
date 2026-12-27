@@ -6706,7 +6706,7 @@ async function isMapsPaid() {
 async function mapsAccessOk(deviceId) {
     if (!(await isMapsPaid())) return true;
     try {
-        const d = await db.collection('map_subscriptions').doc(deviceId).get();
+        const d = await (await mapsSubRef(deviceId)).get();
         return d.exists && Number(d.data().expiresAt) > Date.now();
     } catch (e) {
         console.warn('[maps] subscription check failed:', e.message);
@@ -6728,7 +6728,7 @@ app.get('/api/maps/status', async (req, res) => {
     if (!db) return res.status(503).json({ error: 'DB not ready' });
     try {
         const paid = await isMapsPaid();
-        const d = await db.collection('map_subscriptions').doc(deviceId).get();
+        const d = await (await mapsSubRef(deviceId)).get();
         const expiresAt = d.exists ? Number(d.data().expiresAt) || 0 : 0;
         return res.json({ paid, active: expiresAt > Date.now(), expiresAt, priceUsd: NOWPAYMENTS_PACKS[MAPS_PACK_ID].usd });
     } catch (e) {
@@ -6778,7 +6778,7 @@ app.post('/api/gradiometer/help', async (req, res) => {
     let licensed = false;
     try {
         if (db) {
-            const d = await db.collection('map_subscriptions').doc(deviceId).get();
+            const d = await (await mapsSubRef(deviceId)).get();
             licensed = d.exists && Number(d.data().expiresAt) > Date.now();
         }
     } catch (e) { console.warn('[help] subscription check failed:', e.message); }
@@ -6839,7 +6839,7 @@ app.post('/api/trial/usage', async (req, res) => {
             if (ms > 0) tx.set(ref, { day, usedMs: after });
             return after;
         });
-        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        const sub = await (await mapsSubRef(deviceId)).get();
         return res.json({ remainingMs: BT_TRIAL_MS - used, expiresAt: sub.exists ? Number(sub.data().expiresAt) || 0 : 0 });
     } catch (e) {
         console.warn('[bt-trial] failed:', e.message);
@@ -6869,7 +6869,7 @@ app.post('/api/studio/change', async (req, res) => {
     }
     if (!db || !CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET) return res.status(503).json({ error: 'Not configured' });
     try {
-        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        const sub = await (await mapsSubRef(deviceId)).get();
         if (!sub.exists || !(sub.data().expiresAt > Date.now())) return res.status(402).json({ error: 'Pro required' });
         const key = [lat.toFixed(4), lon.toFixed(4), from, to, metric].join();
         let png = changeCache.get(key);
@@ -6915,7 +6915,7 @@ app.post('/api/studio/dem', async (req, res) => {
     }
     if (!db || !CDSE_CLIENT_ID || !CDSE_CLIENT_SECRET) return res.status(503).json({ error: 'Not configured' });
     try {
-        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        const sub = await (await mapsSubRef(deviceId)).get();
         if (!sub.exists || !(sub.data().expiresAt > Date.now())) return res.status(402).json({ error: 'Pro required' });
         const key = lat.toFixed(4) + ',' + lon.toFixed(4);
         let png = demCache.get(key);
@@ -6958,7 +6958,7 @@ app.post('/api/studio/rock', async (req, res) => {
     const key = getNextGeminiKey();
     if (!db || !key) return res.status(503).json({ error: 'Not configured' });
     try {
-        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        const sub = await (await mapsSubRef(deviceId)).get();
         if (!sub.exists || !(sub.data().expiresAt > Date.now())) return res.status(402).json({ error: 'Pro required' });
         if (!rockLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Limit reached' });
         const out = await callGemini(key, GEMINI_MODELS[0], [{ role: 'user', content: 'حلل هذه الصورة.' }], ROCK_PROMPT,
@@ -6984,7 +6984,7 @@ app.post('/api/studio/agent', async (req, res) => {
     const key = getNextGeminiKey();
     if (!db || !key) return res.status(503).json({ error: 'Not configured' });
     try {
-        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        const sub = await (await mapsSubRef(deviceId)).get();
         if (!sub.exists || !(sub.data().expiresAt > Date.now())) return res.status(402).json({ error: 'Pro required' });
         if (!agentLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Limit reached' });
         let geology = 'غير متوفرة';
@@ -7079,7 +7079,7 @@ app.post('/nowpayments/ipn', async (req, res) => {
                 return;
             }
             if (o.packId === MAPS_PACK_ID) {
-                const subRef = db.collection('map_subscriptions').doc(o.deviceId);
+                const subRef = await mapsSubRef(o.deviceId);
                 const sub = await tx.get(subRef);
                 const from = Math.max(Date.now(), sub.exists ? Number(sub.data().expiresAt) || 0 : 0);
                 tx.set(subRef, { expiresAt: from + 365 * 86_400_000, lastOrderId: order_id }, { merge: true });
@@ -7143,6 +7143,135 @@ app.post('/nowpayments/ipn', async (req, res) => {
         console.error('[nowpayments] ipn:', e.message);
         return res.status(500).send('Error');
     }
+});
+
+/* ZV-WEB-LINK: a browser (grweb_) shares the maps subscription of the phone that created its code. */
+async function mapsSubId(deviceId) {
+    if (!String(deviceId).startsWith('grweb_')) return deviceId;
+    const d = await db.collection('map_links').doc(deviceId).get();
+    return d.exists ? d.data().phoneId : deviceId;
+}
+const mapsSubRef = async (deviceId) => db.collection('map_subscriptions').doc(await mapsSubId(deviceId));
+const mapsPairLimiter = new RateLimiter(5, 60_000, 'maps-pair');
+const mapsClaimTotal = new RateLimiter(30, 60_000, 'maps-claim-total');   // slows code guessing
+app.post('/api/maps/pair/create', async (req, res) => {
+    const { deviceId, pkg } = req.body || {};
+    if (!isValidDeviceId(deviceId) || deviceId.startsWith('grweb_') || !GRADIOMETER_PACKAGES.includes(pkg)) return res.status(400).json({ error: 'Invalid request' });
+    if (!mapsPairLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+    if (!db) return res.status(503).json({ error: 'DB not ready' });
+    try {
+        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
+        if (!sub.exists || !(Number(sub.data().expiresAt) > Date.now())) return res.status(404).json({ error: 'NO_SUBSCRIPTION' });
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const code = Array.from({ length: 8 }, () => chars[crypto.randomInt(chars.length)]).join('');
+        await db.collection('map_pairs').doc(code).set({ phoneId: deviceId, expires: Date.now() + 10 * 60_000 });
+        res.json({ code, minutes: 10 });
+    } catch (e) { console.warn('[maps-pair]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+app.post('/api/maps/pair/claim', async (req, res) => {
+    const deviceId = req.body && req.body.deviceId;
+    const code = String((req.body && req.body.code) || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!isValidDeviceId(deviceId) || !deviceId.startsWith('grweb_') || code.length !== 8) return res.status(400).json({ error: 'Invalid request' });
+    if (!mapsPairLimiter.check(deviceId).allowed || !mapsClaimTotal.check('all').allowed) return res.status(429).json({ error: 'Too many requests' });
+    if (!db) return res.status(503).json({ error: 'DB not ready' });
+    try {
+        const ref = db.collection('map_pairs').doc(code);
+        const ok = await db.runTransaction(async (tx) => {
+            const p = await tx.get(ref);
+            if (!p.exists || p.data().expires < Date.now()) return false;
+            const { phoneId } = p.data();
+            const links = await tx.get(db.collection('map_links').where('phoneId', '==', phoneId).limit(10));
+            const others = links.docs.filter(x => x.id !== deviceId).sort((a, b) => a.data().at - b.data().at);
+            while (others.length >= 2) tx.delete(others.shift().ref);   // 2 browsers per phone
+            tx.set(db.collection('map_links').doc(deviceId), { phoneId, at: Date.now() });
+            tx.delete(ref);
+            return true;
+        });
+        res.status(ok ? 200 : 404).json(ok ? { ok: true } : { error: 'BAD_CODE' });
+    } catch (e) { console.warn('[maps-pair]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+
+/* ZV-WEB-COMMUNITY: web posts stay hidden until an admin approves them. */
+const WEB_BANNED = ['porn', 'nudes', 'sex video', 'child porn', 'bomb making', 'build a bomb', 'make a bomb', 'pipe bomb', 'kill yourself',
+    'سكس', 'إباحي', 'اباحي', 'عبوة ناسفة', 'صناعة قنبلة', 'صنع قنبلة', 'صنع متفجرات', 'اقتل نفسك'];
+const webPostLimiter = new RateLimiter(3, 24 * 3_600_000, 'web-post');
+const webPostTotal = new RateLimiter(40, 24 * 3_600_000, 'web-post-total');
+const webReportLimiter = new RateLimiter(10, 24 * 3_600_000, 'web-report');
+const webHash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 32);
+const webPost = (d) => {
+    const x = d.data();
+    return { id: d.id, title: x.title || '', description: x.description || '', author: x.author || '', category: x.category || 'OTHER',
+        imageUrl: x.imageUrl || '', createdAtMs: x.createdAtMs || 0, likes: Array.isArray(x.likedBy) ? x.likedBy.length : 0 };
+};
+const webAdmin = (req) => {
+    const got = Buffer.from(String(req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
+    const want = Buffer.from(ADMIN_TOKEN || '');
+    return want.length > 0 && got.length === want.length && crypto.timingSafeEqual(got, want);
+};
+app.get('/api/community/web/posts', async (req, res) => {
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    try {
+        const snap = await gradDb.collection('circuits').orderBy('createdAtMs', 'desc').limit(100).get();
+        res.json({ posts: snap.docs.filter(d => d.data().hidden !== true).map(webPost) });
+    } catch (e) { console.warn('[community-web]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+app.post('/api/community/web/posts', async (req, res) => {
+    const b = req.body || {};
+    const clean = (v, n) => String(v || '').trim().slice(0, n);
+    const title = clean(b.title, 80), description = clean(b.description, 1000), author = clean(b.author, 30) || 'مجهول';
+    const category = ['ESP32', 'MAGNETOMETER', 'GRADIOMETER', 'OTHER'].includes(b.category) ? b.category : 'OTHER';
+    if (!isValidDeviceId(b.deviceId) || title.length < 3 || description.length < 10 || b.acceptTerms !== true) return res.status(400).json({ error: 'Invalid request' });
+    const text = `${title} ${description} ${author}`.toLowerCase();
+    if (WEB_BANNED.some(t => text.includes(t))) return res.status(422).json({ error: 'CONTENT_REJECTED' });
+    const img = b.image ? Buffer.from(String(b.image), 'base64') : null;
+    if (img && (img.length > COMMUNITY_MAX_BYTES || img[0] !== 0xFF || img[1] !== 0xD8)) return res.status(400).json({ error: 'BAD_IMAGE' });
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    if (img && !useSupabaseStorage()) return res.status(503).json({ error: 'STORAGE_NOT_CONFIGURED' });
+    if (!webPostLimiter.check(b.deviceId).allowed || !webPostTotal.check('all').allowed) return res.status(429).json({ error: 'DAILY_LIMIT' });
+    try {
+        let imageUrl = '';
+        if (img) {
+            await communityEnsureBucket();
+            const path = `posts/${crypto.randomUUID()}.jpg`;
+            const r = await communityFetch(`object/${COMMUNITY_BUCKET}/${path}`, 'POST', img, 'image/jpeg');
+            if (!r.ok) throw new Error(`upload HTTP ${r.status}`);
+            imageUrl = `${SUPABASE_URL}/storage/v1/object/public/${COMMUNITY_BUCKET}/${path}`;
+        }
+        await gradDb.collection('circuits').add({ title, description, author, category, components: [], imageUrl, likedBy: [],
+            authorId: 'web:' + webHash(b.deviceId), createdAtMs: Date.now(), hidden: true, hiddenReason: 'web_pending', source: 'web' });
+        res.json({ ok: true, pending: true });
+    } catch (e) { console.warn('[community-web]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+app.post('/api/community/web/report', async (req, res) => {
+    const { deviceId, postId, reason } = req.body || {};
+    if (!isValidDeviceId(deviceId) || !/^[A-Za-z0-9-]{6,64}$/.test(postId || '') || !['SPAM', 'INAPPROPRIATE', 'DANGEROUS', 'HARASSMENT', 'COPYRIGHT', 'OTHER'].includes(reason)) return res.status(400).json({ error: 'Invalid request' });
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    if (!webReportLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
+    try {
+        await gradDb.collection('reports').doc('web-' + webHash(deviceId + postId)).set({ reporterId: 'web:' + webHash(deviceId), postId, reason,
+            details: '', status: 'open', createdAt: require('firebase-admin').firestore.FieldValue.serverTimestamp() });
+        res.json({ ok: true });
+    } catch (e) { console.warn('[community-web]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+app.get('/api/community/web/pending', async (req, res) => {
+    if (!webAdmin(req)) return res.status(401).json({ error: 'unauthorized' });
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    try {
+        const snap = await gradDb.collection('circuits').where('hiddenReason', '==', 'web_pending').limit(50).get();
+        res.json({ posts: snap.docs.map(webPost) });
+    } catch (e) { res.status(500).json({ error: 'Failed' }); }
+});
+app.post('/api/community/web/review', async (req, res) => {
+    if (!webAdmin(req)) return res.status(401).json({ error: 'unauthorized' });
+    const { id, action } = req.body || {};
+    if (!/^[A-Za-z0-9-]{6,64}$/.test(id || '') || !['approve', 'delete'].includes(action)) return res.status(400).json({ error: 'Invalid request' });
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    try {
+        const ref = gradDb.collection('circuits').doc(id), d = await ref.get();
+        if (!d.exists || d.data().hiddenReason !== 'web_pending') return res.status(404).json({ error: 'Not found' });
+        if (action === 'delete') await ref.delete(); else await ref.update({ hidden: false, hiddenReason: '' });
+        res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: 'Failed' }); }
 });
 
 // LICENSE_RESTORE_V1
@@ -10428,8 +10557,12 @@ app.post('/api/agent/step', async (req, res) => {
     if (step >= maxSteps) return res.json({ ok: true, type: 'final', text: '', limit: true });
     const lastStep = step === maxSteps - 1;
 
-    const allowed = phone ? { open_app: AGENT_TOOLS.open_app, ...AGENT_PHONE_TOOLS } : agentAllowedTools(licensed);
-    const systemPrompt = phone ? agentPhonePrompt(allowed, lang, lastStep) : agentSystemPrompt(allowed, lang, lastStep);
+    const WEB_AGENT_TOOLS = ['open_lab', 'web_search', 'search_info', 'generate_image'];
+    const all = agentAllowedTools(licensed);
+    const allowed = phone ? { open_app: AGENT_TOOLS.open_app, ...AGENT_PHONE_TOOLS }
+        : body.web === true ? Object.fromEntries(WEB_AGENT_TOOLS.filter(k => all[k]).map(k => [k, all[k]])) : all;
+    const systemPrompt = (phone ? agentPhonePrompt(allowed, lang, lastStep) : agentSystemPrompt(allowed, lang, lastStep))
+        + (body.web === true && !phone ? '\nYou are running on the Zevorix WEBSITE, not the Android app. Only the listed tools exist; ignore any mention of other tools.' : '');
     const callModel = (messages) => handleChatCore({
         licenseKey, realKey, deviceId, messages, systemPrompt,
         provider: body.provider, providers: body.providers, model: requestedModel,
