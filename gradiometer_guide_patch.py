@@ -54,3 +54,81 @@ sub(H, ".apply { if (attach && screenshot != null)",
     ".apply { if (attach && page.isNotBlank()) put(\"page\", page) }\n                .apply { if (attach && screenshot != null)")
 sub(H, "تُرسل صورتها", "تُرسل صورتها ونصوصها")
 print(">> Page guide agent added")
+
+# ---- ضغط الأزرار بموافقة المستخدم ----
+PRESS = r"""package io.mycompany.gradiometer.assistant
+
+import android.view.View
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import java.lang.ref.WeakReference
+
+object HelpMemory {
+    var chat: List<Pair<String, String>> = emptyList()
+    var view: WeakReference<View>? = null
+}
+
+/** لا يضغط المساعد أزرار الدفع أو الحذف أو الإرسال أبداً، فالمستخدم يضغطها بنفسه. */
+private val NEVER = listOf("شراء", "اشتر", "دفع", "ادفع", "حذف", "احذف", "امسح", "مسح الكل", "إرسال", "أرسل", "نشر", "انشر",
+    "buy", "purchase", "pay", "subscribe", "delete", "remove", "clear", "erase", "send", "publish")
+
+private fun clickables(view: View): Map<String, () -> Boolean> {
+    val found = LinkedHashMap<String, () -> Boolean>()
+    val repeated = HashSet<String>()
+    fun walk(node: SemanticsNode) {
+        val click = node.config.getOrNull(SemanticsActions.OnClick)?.action
+        if (click != null && node.config.getOrNull(SemanticsProperties.Disabled) == null) {
+            val text = node.config.getOrNull(SemanticsProperties.Text)?.joinToString(" ") { it.text }.orEmpty()
+            val label = text.ifBlank { node.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(" ").orEmpty() }
+                .replace(Regex("\\s+"), " ").trim().take(60)
+            if (label.isNotEmpty() && NEVER.none { label.contains(it, ignoreCase = true) }) {
+                if (found.put(label, click) != null) repeated.add(label)
+            }
+        }
+        node.children.forEach { walk(it) }
+    }
+    walk((view as RootForTest).semanticsOwner.rootSemanticsNode)
+    repeated.forEach { found.remove(it) }   // two buttons with one name: do not guess
+    return found
+}
+
+fun pageButtons(): List<String> = runCatching {
+    HelpMemory.view?.get()?.let { clickables(it).keys.take(40) } ?: emptyList()
+}.getOrDefault(emptyList())
+
+/** يُنفَّذ بعد إغلاق نافذة المساعد، على الشاشة التي خلفها. */
+fun pressButton(label: String, done: (Boolean) -> Unit) {
+    val view = HelpMemory.view?.get() ?: return done(false)
+    view.postDelayed({ done(runCatching { clickables(view)[label]?.invoke() == true }.getOrDefault(false)) }, 400)
+}
+"""
+with open(os.path.join(P, "assistant/PressButton.kt"), "w", encoding="utf-8") as f: f.write(PRESS)
+sub("assistant/PageText.kt", "fun pageText(view: View): String = runCatching {\n",
+    "fun pageText(view: View): String = runCatching {\n    HelpMemory.view = java.lang.ref.WeakReference(view)\n")
+sub(H, "var chat by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }\n",
+    "var chat by remember { mutableStateOf(HelpMemory.chat) }\n    LaunchedEffect(chat) { HelpMemory.chat = chat }\n    var pending by remember { mutableStateOf<String?>(null) }\n")
+sub(H, "        busy = true\n        error = null\n", "        busy = true\n        error = null\n        pending = null\n")
+sub(H, ".apply { if (attach && page.isNotBlank()) put(\"page\", page) }\n",
+    ".apply { if (attach && page.isNotBlank()) put(\"page\", page) }\n                .apply { if (attach) put(\"buttons\", JSONArray(pageButtons())) }\n")
+sub(H, "                chat = history + (\"assistant\" to reply)\n",
+    "                chat = history + (\"assistant\" to reply)\n                pending = JSONObject(text).optString(\"action\").ifBlank { null }\n")
+sub(H, "                if (busy) LinearProgressIndicator",
+    """                pending?.let { label ->
+                    Text(t("هل أضغط «$label»؟", "Press “$label”?"))
+                    Row {
+                        TextButton(onClick = {
+                            pending = null
+                            val app = ctx.applicationContext
+                            val ok = t("تم. افتح 🤖 للمتابعة.", "Done. Open 🤖 to continue.")
+                            val no = t("تعذر ضغط الزر، اضغطه بنفسك.", "Could not press it, please tap it yourself.")
+                            onClose()
+                            pressButton(label) { pressed -> android.widget.Toast.makeText(app, if (pressed) ok else no, android.widget.Toast.LENGTH_SHORT).show() }
+                        }) { Text(t("اضغط", "Press")) }
+                        TextButton(onClick = { pending = null }) { Text(t("لا", "No")) }
+                    }
+                }
+                if (busy) LinearProgressIndicator""")
+print(">> Assistant button press added")
