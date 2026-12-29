@@ -420,7 +420,7 @@ function dropToFreeTier(req, res) {
         b.fallback = true;
     }
 }
-// Licensed requests with credits use OpenRouter only; everything else uses the direct provider keys.
+// Every paid model uses OpenRouter only; free models may use their configured free-provider routes.
 function orOnly() { return !!OR_PAID && orLicense.getStore() === true; }
 function orKey() {
     if (orLicense.getStore() !== true) throw new Error('openrouter 402: license required');
@@ -1144,6 +1144,8 @@ const OTHER_PRICES = [
     [/^gpt-6(\.1)?-sol/, { in: 2, out: 10 }],
     [/^gpt-6.*astra/, { in: 10, out: 50 }],
     [/^gemini-4-neon/, { in: 3, out: 15 }],
+    [/^gemini-4-(carbon|argon)/, { in: 4, out: 20 }],
+    [/^gemini-4-hydrogen/, { in: 1.5, out: 7.5 }],
     [/^gemini-.*live/, { in: 0.75, out: 4.5 }],
     [/^gemini-3\.5-flash-lite/, { in: 0.30, out: 2.5 }],
     [/^gemini-3\.1-flash-lite/, { in: 0.25, out: 1.5 }],
@@ -1477,7 +1479,10 @@ const GEMINI_MODELS = [
     'gemini-3.8-flash',
     'gemini-3.8-live',
     'gemini-3.8-live-extended-thinking',
-    'gemini-4-neon'
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-carbon',
+    'gemini-4-argon'
 ];
 const OPENAI_MODELS = [
     'gpt-6-luna',
@@ -1567,11 +1572,13 @@ const PROVIDER_MODELS = { gemini: GEMINI_MODELS, openai: OPENAI_MODELS, claude: 
 
 // Paid-model gate. FREE_MODELS applies only to Gemini and is intersected with GEMINI_MODELS.
 // OpenRouter models are free only when explicitly suffixed :free.
-// Every Gemini model is free except gemini-3.8-flash and gemini-4-neon (paid: need a license + credits).
-// Override: FREE_MODELS="gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-live,gemini-3.8-live-extended-thinking"
+// Every Gemini model is free except gemini-4-neon, gemini-4-carbon and gemini-4-argon (paid: need a license + credits).
+// gemini-4-carbon / gemini-4-argon are served ONLY through the paid OpenRouter key, never the direct Gemini key.
+// Override: FREE_MODELS="gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-flash,gemini-4-hydrogen,gemini-3.8-live,gemini-3.8-live-extended-thinking"
+const OR_ONLY_MODELS = new Set(['gemini-4-carbon', 'gemini-4-argon']);
 const FREE_MODELS = new Set(
-    (process.env.FREE_MODELS || 'gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-live,gemini-3.8-live-extended-thinking')
-        .split(',').map(x => x.trim()).filter(x => x && GEMINI_MODELS.includes(x))
+    (process.env.FREE_MODELS || 'gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-flash,gemini-4-hydrogen,gemini-3.8-live,gemini-3.8-live-extended-thinking')
+        .split(',').map(x => x.trim()).filter(x => x && GEMINI_MODELS.includes(x) && !OR_ONLY_MODELS.has(x))
 );
 const isFreeModel = (provider, model) => {
     if (provider === 'gemini') return FREE_MODELS.has(model);
@@ -1713,8 +1720,13 @@ async function callOne(provider, model, messages, systemPrompt, attachments, web
     // Huge files need longer; the app waits 360s.
     const timer = setTimeout(() => ac.abort(), timeoutMs || (isHugeRequest(messages, systemPrompt) ? Math.max(ATTEMPT_TIMEOUT_MS, 350_000) : ATTEMPT_TIMEOUT_MS));
     try {
+        // One enforced gateway for every paid chat model, including Gemini with web search.
+        if (isPaidModel(provider, model)) {
+            requirePaidOpenRouter(provider, model);
+            return await callPaidOR(provider, model, messages, systemPrompt, attachments, ac.signal, webSearch);
+        }
         if (provider === 'gemini') {
-            // No direct Gemini key: go through OpenRouter (orKey() allows licensed requests only). Web search needs the direct key.
+            // Free Gemini models may use Google's direct API; paid models have already been routed above.
             if (orOnly() || (!GEMINI_API_KEYS.length && OR_PAID && !webSearch)) return await callPaidOR('gemini', model, messages, systemPrompt, attachments, ac.signal, webSearch);
             let lastErr;
             const tries = Math.min(Math.max(GEMINI_API_KEYS.length, 1), 2);
@@ -1820,6 +1832,15 @@ function toGeminiParts(messages, attachments) {
 // ---- Paid models through OpenRouter (set OPENROUTER_PAID_API_KEY; unset = direct provider APIs) ----
 const OR_PAID = (process.env.OPENROUTER_PAID_API_KEY || '').trim();
 const OR_VENDOR = { claude: 'anthropic', openai: 'openai', deepseek: 'deepseek', gemini: 'google' };
+// PAID_MODELS_OPENROUTER_ONLY_V1:
+// Every paid chat model must use OPENROUTER_PAID_API_KEY. Never fall back to vendor keys.
+function isPaidModel(provider, model) {
+    return Object.prototype.hasOwnProperty.call(OR_VENDOR, provider) && !isFreeModel(provider, model);
+}
+function requirePaidOpenRouter(provider, model) {
+    if (!OR_PAID) throw new Error(`PAID_PROVIDER_NOT_CONFIGURED: OPENROUTER_PAID_API_KEY is required for ${provider}/${model}`);
+}
+
 // ---- LARGE_FILES_V1: huge code files ------------------------------------------------
 // A file goes to the model whole when it fits. Otherwise the model gets an outline of the file plus the parts
 // that match the question. LARGE_FILE_MAX_CHARS caps what one request may send (it is what you pay OpenRouter for).
@@ -1975,6 +1996,7 @@ async function getOpenRouterGenerationUsage(generationId, apiKey = OR_PAID) {
 }
 
 async function callPaidOR(provider, model, messages, systemPrompt, attachments, signal, webSearch) {
+    requirePaidOpenRouter(provider, model);
     const json = await (await orRequest(provider, model, messages, systemPrompt, attachments, signal, false, webSearch)).json();
     const sources = webSearch ? (json.choices?.[0]?.message?.annotations || []).map(a => a.url_citation).filter(c => c && c.url)
         .slice(0, 8).map(c => ({ title: String(c.title || '').slice(0, 150), url: c.url })) : undefined;
@@ -1985,6 +2007,7 @@ async function callPaidOR(provider, model, messages, systemPrompt, attachments, 
         generationId: json.id || null, actualCostUsd: normalizeUsage(usage)?.actualCostUsd ?? null };
 }
 async function* streamPaidOR(provider, model, messages, systemPrompt, attachments, signal, meter) {
+    requirePaidOpenRouter(provider, model);
     if (meter) { meter.openRouter = true; meter.billingApiKey = OR_PAID; }
     const res = await orRequest(provider, model, messages, systemPrompt, attachments, signal, true);
     const reader = res.body.getReader();
@@ -2214,7 +2237,7 @@ async function orVideoJob(body, submitTimeoutMs = 60_000, attempt = 0) {
 }
 
 async function callGemini(apiKey, model, messages, systemPrompt, attachments, signal, webSearch) {
-    if (OR_PAID && (orOnly() || (!webSearch && !FREE_MODELS.has(model)))) return callPaidOR('gemini', model, messages, systemPrompt, attachments, signal, webSearch);
+    if (isPaidModel('gemini', model) || orOnly()) return callPaidOR('gemini', model, messages, systemPrompt, attachments, signal, webSearch);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const body = {
         system_instruction: { parts: [{ text: systemPrompt }] },
@@ -2242,7 +2265,7 @@ async function callGemini(apiKey, model, messages, systemPrompt, attachments, si
 }
 
 async function callOpenAI(apiKey, model, messages, systemPrompt, signal) {
-    if (orOnly()) return callPaidOR('openai', model, messages, systemPrompt, null, signal);
+    if (isPaidModel('openai', model) || orOnly()) return callPaidOR('openai', model, messages, systemPrompt, null, signal);
     const url = 'https://api.openai.com/v1/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], max_tokens: 8192 };
@@ -2331,7 +2354,7 @@ async function* streamMistralModeration(apiKey, model, messages, signal, meter) 
 
 // DeepSeek uses an OpenAI-compatible API (text only: attachments are not sent).
 async function callDeepSeek(apiKey, model, messages, systemPrompt, signal) {
-    if (orOnly()) return callPaidOR('deepseek', model, messages, systemPrompt, null, signal);
+    if (isPaidModel('deepseek', model) || orOnly()) return callPaidOR('deepseek', model, messages, systemPrompt, null, signal);
     const url = 'https://api.deepseek.com/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], max_tokens: 8192 };
@@ -2441,7 +2464,7 @@ async function* streamFreeCompat(provider, apiKey, model, messages, systemPrompt
 }
 
 async function callClaude(apiKey, model, messages, systemPrompt, attachments, signal) {
-    if (orOnly()) return callPaidOR('claude', model, messages, systemPrompt, attachments, signal);
+    if (isPaidModel('claude', model) || orOnly()) return callPaidOR('claude', model, messages, systemPrompt, attachments, signal);
     const url = 'https://api.anthropic.com/v1/messages';
     const claudeMessages = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     if (attachments && attachments.length > 0) {
@@ -2467,7 +2490,7 @@ async function callClaude(apiKey, model, messages, systemPrompt, attachments, si
 
 // --- Streaming generators ---
 async function* streamGemini(apiKey, model, messages, systemPrompt, attachments, signal, meter) {
-    if (OR_PAID && (orOnly() || !apiKey || !FREE_MODELS.has(model))) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
+    if (isPaidModel('gemini', model) || orOnly()) { yield* streamPaidOR('gemini', model, messages, systemPrompt, attachments, signal, meter); return; }
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
     const body = {
         system_instruction: { parts: [{ text: systemPrompt }] },
@@ -2505,7 +2528,7 @@ async function* streamGemini(apiKey, model, messages, systemPrompt, attachments,
 }
 
 async function* streamOpenAI(apiKey, model, messages, systemPrompt, signal, meter) {
-    if (orOnly()) { yield* streamPaidOR('openai', model, messages, systemPrompt, null, signal, meter); return; }
+    if (isPaidModel('openai', model) || orOnly()) { yield* streamPaidOR('openai', model, messages, systemPrompt, null, signal, meter); return; }
     const url = 'https://api.openai.com/v1/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], stream: true, stream_options: { include_usage: true }, max_tokens: 8192 };
@@ -2534,7 +2557,7 @@ async function* streamOpenAI(apiKey, model, messages, systemPrompt, signal, mete
 }
 
 async function* streamDeepSeek(apiKey, model, messages, systemPrompt, signal, meter) {
-    if (orOnly()) { yield* streamPaidOR('deepseek', model, messages, systemPrompt, null, signal, meter); return; }
+    if (isPaidModel('deepseek', model) || orOnly()) { yield* streamPaidOR('deepseek', model, messages, systemPrompt, null, signal, meter); return; }
     const url = 'https://api.deepseek.com/chat/completions';
     const normalized = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     const body = { model, messages: [{ role: 'system', content: systemPrompt }, ...normalized], stream: true, stream_options: { include_usage: true }, max_tokens: 8192 };
@@ -2563,7 +2586,7 @@ async function* streamDeepSeek(apiKey, model, messages, systemPrompt, signal, me
 }
 
 async function* streamClaude(apiKey, model, messages, systemPrompt, attachments, signal, meter) {
-    if (orOnly()) { yield* streamPaidOR('claude', model, messages, systemPrompt, attachments, signal, meter); return; }
+    if (isPaidModel('claude', model) || orOnly()) { yield* streamPaidOR('claude', model, messages, systemPrompt, attachments, signal, meter); return; }
     const url = 'https://api.anthropic.com/v1/messages';
     const base = messages.map(m => ({ role: normalizeRole(m.role), content: m.content }));
     if (attachments && attachments.length > 0) {
@@ -2796,7 +2819,11 @@ app.post('/api/ai/chat/stream', async (req, res) => {
         usageMeter.output = 0;
         try {
             let stream;
-            if (p === 'gemini') {
+            // All paid chat models use the paid OpenRouter key, regardless of provider or web-search mode.
+            if (isPaidModel(p, model)) {
+                requirePaidOpenRouter(p, model);
+                stream = streamPaidOR(p, model, messages, systemPrompt || '', attachments || [], ac.signal, usageMeter);
+            } else if (p === 'gemini') {
                 const apiKey = getNextGeminiKey();
                 if (!apiKey && !OR_PAID) continue;
                 stream = streamGemini(apiKey, model, messages, systemPrompt || '', attachments || [], ac.signal, usageMeter);
