@@ -7295,7 +7295,15 @@ app.post('/api/community/web/review', async (req, res) => {
 require('./license_restore')(app, {
     db: () => db, ready: () => firebaseReady, now: () => Date.now(), RateLimiter, isValidDeviceId, isValidLicenseKey,
     verifyIdToken: (t) => admin.auth().verifyIdToken(t, true),
+    deleteUser: (uid) => admin.auth().deleteUser(uid),
+    // MAPS_ACCOUNT_V1: checking a Gradiometer sign-in token needs only the project id, no service account.
+    verifyGradiometerToken: (t) => gradAuthApp().auth().verifyIdToken(t),
+    isGradiometerPackage: (p) => GRADIOMETER_PACKAGES.includes(p),
 });
+let gradAuth = null;
+function gradAuthApp() {
+    return gradAuth || (gradAuth = admin.initializeApp({ projectId: process.env.GRADIOMETER_PROJECT_ID || 'gradiometre' }, 'gradiometer-auth'));
+}
 
 // The app polls this after the user returns from the payment page.
 app.post('/api/nowpayments/status', async (req, res) => {
@@ -10578,7 +10586,7 @@ app.post('/api/agent/step', async (req, res) => {
     if (step >= maxSteps) return res.json({ ok: true, type: 'final', text: '', limit: true });
     const lastStep = step === maxSteps - 1;
 
-    const WEB_AGENT_TOOLS = ['open_lab', 'web_search', 'search_info', 'generate_image'];
+    const WEB_AGENT_TOOLS = ['open_lab', 'lab_task', 'read_lab', 'web_search', 'search_info', 'generate_image', 'generate_video', 'generate_music'];
     const all = agentAllowedTools(licensed);
     const allowed = phone ? { open_app: AGENT_TOOLS.open_app, ...AGENT_PHONE_TOOLS }
         : body.web === true ? Object.fromEntries(WEB_AGENT_TOOLS.filter(k => all[k]).map(k => [k, all[k]])) : all;
