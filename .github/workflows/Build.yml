@@ -200,6 +200,13 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
 
+      - name: Print SHA-1
+        shell: bash
+        run: keytool -list -v -keystore app/release.jks -storepass "$P" -alias "$A" | grep -E "SHA1|SHA256"
+        env:
+          P: ${{ secrets.KEYSTORE_PASSWORD }}
+          A: ${{ secrets.KEY_ALIAS }}
+
       # بناء الـ APK منفصلاً
       - name: Build Release APK
         shell: bash
