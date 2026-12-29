@@ -208,3 +208,106 @@ if s.count(A) != 1:
 open(screen, "w", encoding="utf-8").write(s.replace(A, A + "        WebLinkButton()\n"))
 open(os.path.join(PRO_DIR, "WebLink.kt"), "w", encoding="utf-8").write(KT)
 print(">> Website link button added")
+
+# ---- MAPS_ACCOUNT_V1: تسجيل دخول Google اختياري لحفظ الاشتراك ----
+# تطبيق Firebase ثانوي حتى لا يتغير المستخدم المجهول الذي يملك منشورات المجتمع.
+KT = r'''package io.mycompany.gradiometer.pro
+
+import android.content.Context
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.GoogleAuthProvider
+import io.mycompany.gradiometer.billing.BillingConfig
+import io.mycompany.gradiometer.i18n.AppLanguage
+import io.mycompany.gradiometer.net.ServerBases
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+private fun t(ar: String, en: String) = if (AppLanguage.english) en else ar
+
+private suspend fun sendAccount(ctx: Context, googleToken: String, action: String): String {
+    val app = FirebaseApp.getApps(ctx).firstOrNull { it.name == "license" }
+        ?: FirebaseApp.initializeApp(ctx, FirebaseApp.getInstance().options, "license")
+    val auth = FirebaseAuth.getInstance(app)
+    val user = auth.signInWithCredential(GoogleAuthProvider.getCredential(googleToken, null)).await().user
+    val idToken = user?.getIdToken(false)?.await()?.token ?: return t("تعذر تسجيل الدخول", "Sign-in failed")
+    @Suppress("HardwareIds")
+    val id = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+    val body = JSONObject().put("deviceId", id).put("pkg", BillingConfig.PACKAGE_NAME).put("action", action).toString()
+    return withContext(Dispatchers.IO) {
+        val c = URL(ServerBases.healthy() + "/api/maps/account").openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = "POST"
+            c.connectTimeout = 10_000
+            c.readTimeout = 40_000
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.setRequestProperty("Authorization", "Bearer $idToken")
+            c.outputStream.use { it.write(body.toByteArray()) }
+            when (c.responseCode) {
+                200 -> if (action == "unlink") t("حُذف الحساب", "Account deleted")
+                    else if (JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optBoolean("active")) t("رُبط اشتراكك ✅", "Pass linked ✅")
+                    else t("رُبط الحساب، ولا يوجد اشتراك فعّال", "Account linked, no active pass")
+                404 -> t("لا يوجد اشتراك في هذا الحساب. اشترك أولاً ثم سجّل الدخول.", "No pass on this account. Buy first, then sign in.")
+                409 -> t("هذا الاشتراك مربوط بحساب آخر", "This pass belongs to another account")
+                else -> t("تعذر الربط", "Could not link")
+            }
+        } finally { c.disconnect() }
+    }
+}
+
+@Composable
+fun GoogleAccountButtons(onChanged: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var message by remember { mutableStateOf("") }
+    var action by rememberSaveable { mutableStateOf("") }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val attempt = runCatching { GoogleSignIn.getSignedInAccountFromIntent(result.data).getResult(ApiException::class.java).idToken }
+        val token = attempt.getOrNull()
+        if (token == null) {
+            val code = (attempt.exceptionOrNull() as? ApiException)?.statusCode
+            message = t("لم يكتمل تسجيل الدخول", "Sign-in was not completed") + (code?.let { " ($it)" } ?: "")
+        } else scope.launch {
+            message = runCatching { sendAccount(ctx, token, action) }.getOrElse { t("تعذر الاتصال", "Connection failed") }
+            onChanged()
+        }
+    }
+    fun start(next: String) {
+        val res = ctx.resources.getIdentifier("default_web_client_id", "string", ctx.packageName)
+        if (res == 0) { message = t("تسجيل الدخول غير مهيأ في هذه النسخة", "Sign-in is not set up in this build"); return }
+        action = next
+        val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN).requestIdToken(ctx.getString(res)).build()
+        val client = GoogleSignIn.getClient(ctx, options)
+        client.signOut().addOnCompleteListener { launcher.launch(client.signInIntent) }
+    }
+    OutlinedButton(onClick = { start("") }) { Text(t("حفظ/استعادة الاشتراك بحساب جوجل", "Save/restore pass with Google")) }
+    TextButton(onClick = { start("unlink") }) { Text(t("حذف الحساب وفصل الأجهزة", "Delete account and unlink devices")) }
+    if (message.isNotEmpty()) Text(message)
+}
+'''
+open(os.path.join(PRO_DIR, "Account.kt"), "w", encoding="utf-8").write(KT)
+sub(screen, "        WebLinkButton()\n", "        WebLinkButton()\n        GoogleAccountButtons { refresh++ }\n")
+sub(os.path.join(ROOT, "app/build.gradle.kts"), '    implementation("com.google.firebase:firebase-auth")\n',
+    '    implementation("com.google.firebase:firebase-auth")\n    implementation("com.google.android.gms:play-services-auth:21.2.0")\n')
+os.makedirs(os.path.join(ROOT, "app/src/main/res/raw"), exist_ok=True)
+with open(os.path.join(ROOT, "app/src/main/res/raw/keep_google.xml"), "w", encoding="utf-8") as f:
+    f.write('<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/default_web_client_id" />\n')
+print(">> Google account for the Pro pass added")
