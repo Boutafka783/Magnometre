@@ -7263,8 +7263,30 @@ const webHash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex
 const webPost = (d) => {
     const x = d.data();
     return { id: d.id, title: x.title || '', description: x.description || '', author: x.author || '', category: x.category || 'OTHER',
-        imageUrl: x.imageUrl || '', createdAtMs: x.createdAtMs || 0, likes: Array.isArray(x.likedBy) ? x.likedBy.length : 0 };
+        imageUrl: x.imageUrl || '', createdAtMs: x.createdAtMs || 0, authorKey: x.authorId ? webHash('author:' + x.authorId) : '', likes: Array.isArray(x.likedBy) ? x.likedBy.length : 0 };
 };
+// Same order as the app: Supabase first, Firebase Storage if that fails.
+const webBucket = () => require('firebase-admin').storage(gradApp).bucket(process.env.GRADIOMETER_STORAGE_BUCKET
+    || `${process.env.GRADIOMETER_PROJECT_ID || 'gradiometre'}.firebasestorage.app`);
+async function webStoreImage(img) {
+    const name = `${crypto.randomUUID()}.jpg`;
+    if (useSupabaseStorage()) {
+        try {
+            await communityEnsureBucket();
+            const r = await communityFetch(`object/${COMMUNITY_BUCKET}/posts/${name}`, 'POST', img, 'image/jpeg');
+            if (!r.ok) throw new Error(`upload HTTP ${r.status}`);
+            return `${SUPABASE_URL}/storage/v1/object/public/${COMMUNITY_BUCKET}/posts/${name}`;
+        } catch (e) { console.warn('[community-web] Supabase failed, using Firebase:', e.message); }
+    }
+    const bucket = webBucket(), token = crypto.randomUUID(), path = `circuit_images/web/${name}`;
+    await bucket.file(path).save(img, { resumable: false, metadata: { contentType: 'image/jpeg', metadata: { firebaseStorageDownloadTokens: token } } });
+    return `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(path)}?alt=media&token=${token}`;
+}
+// Firebase fallback pictures are not covered by communitySweep, so they go with their post.
+async function webDropImage(url) {
+    const m = /\/o\/(circuit_images%2Fweb%2F[^?]+)\?/.exec(url || '');
+    if (m) await webBucket().file(decodeURIComponent(m[1])).delete().catch(e => console.warn('[community-web] image delete:', e.message));
+}
 const webAdmin = (req) => {
     const got = Buffer.from(String(req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
     const want = Buffer.from(ADMIN_TOKEN || '');
@@ -7288,17 +7310,9 @@ app.post('/api/community/web/posts', async (req, res) => {
     const img = b.image ? Buffer.from(String(b.image), 'base64') : null;
     if (img && (img.length > COMMUNITY_MAX_BYTES || img[0] !== 0xFF || img[1] !== 0xD8)) return res.status(400).json({ error: 'BAD_IMAGE' });
     if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
-    if (img && !useSupabaseStorage()) return res.status(503).json({ error: 'STORAGE_NOT_CONFIGURED' });
     if (!webPostLimiter.check(b.deviceId).allowed || !webPostTotal.check('all').allowed) return res.status(429).json({ error: 'DAILY_LIMIT' });
     try {
-        let imageUrl = '';
-        if (img) {
-            await communityEnsureBucket();
-            const path = `posts/${crypto.randomUUID()}.jpg`;
-            const r = await communityFetch(`object/${COMMUNITY_BUCKET}/${path}`, 'POST', img, 'image/jpeg');
-            if (!r.ok) throw new Error(`upload HTTP ${r.status}`);
-            imageUrl = `${SUPABASE_URL}/storage/v1/object/public/${COMMUNITY_BUCKET}/${path}`;
-        }
+        const imageUrl = img ? await webStoreImage(img) : '';
         await gradDb.collection('circuits').add({ title, description, author, category, components: [], imageUrl, likedBy: [],
             authorId: 'web:' + webHash(b.deviceId), createdAtMs: Date.now(), hidden: true, hiddenReason: 'web_pending', source: 'web' });
         res.json({ ok: true, pending: true });
@@ -7312,6 +7326,55 @@ app.post('/api/community/web/report', async (req, res) => {
     try {
         await gradDb.collection('reports').doc('web-' + webHash(deviceId + postId)).set({ reporterId: 'web:' + webHash(deviceId), postId, reason,
             details: '', status: 'open', createdAt: require('firebase-admin').firestore.FieldValue.serverTimestamp() });
+        res.json({ ok: true });
+    } catch (e) { console.warn('[community-web]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+// Likes and "my posts". The deviceId travels in the body, never in the URL, because it authorizes deletion.
+const webLikeLimiter = new RateLimiter(200, 24 * 3_600_000, 'web-like');
+const webLikeTotal = new RateLimiter(3000, 24 * 3_600_000, 'web-like-total');
+const webPostId = (id) => /^[A-Za-z0-9-]{6,64}$/.test(id || '');
+app.post('/api/community/web/mine', async (req, res) => {
+    const { deviceId } = req.body || {};
+    if (!isValidDeviceId(deviceId)) return res.status(400).json({ error: 'Invalid request' });
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    try {
+        const me = 'web:' + webHash(deviceId), posts = gradDb.collection('circuits');
+        const [liked, mine] = await Promise.all([
+            posts.where('likedBy', 'array-contains', me).limit(200).get(),
+            posts.where('authorId', '==', me).limit(100).get()
+        ]);
+        res.json({ liked: liked.docs.map(d => d.id), mine: mine.docs.map(d => d.id) });
+    } catch (e) { console.warn('[community-web]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+app.post('/api/community/web/like', async (req, res) => {
+    const { deviceId, postId } = req.body || {};
+    if (!isValidDeviceId(deviceId) || !webPostId(postId)) return res.status(400).json({ error: 'Invalid request' });
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    if (!webLikeLimiter.check(deviceId).allowed || !webLikeTotal.check('all').allowed) return res.status(429).json({ error: 'Too many requests' });
+    try {
+        const me = 'web:' + webHash(deviceId), ref = gradDb.collection('circuits').doc(postId);
+        const out = await gradDb.runTransaction(async (tx) => {
+            const d = await tx.get(ref);
+            if (!d.exists || d.data().hidden === true) return null;
+            const list = Array.isArray(d.data().likedBy) ? d.data().likedBy : [];
+            const liked = !list.includes(me);
+            const next = liked ? [...list, me] : list.filter(x => x !== me);
+            tx.update(ref, { likedBy: next });
+            return { liked, likes: next.length };
+        });
+        if (!out) return res.status(404).json({ error: 'Not found' });
+        res.json(out);
+    } catch (e) { console.warn('[community-web]', e.message); res.status(500).json({ error: 'Failed' }); }
+});
+app.post('/api/community/web/delete', async (req, res) => {
+    const { deviceId, postId } = req.body || {};
+    if (!isValidDeviceId(deviceId) || !webPostId(postId)) return res.status(400).json({ error: 'Invalid request' });
+    if (!gradDb) return res.status(503).json({ error: 'Service not ready' });
+    try {
+        const ref = gradDb.collection('circuits').doc(postId), d = await ref.get();
+        if (!d.exists || d.data().authorId !== 'web:' + webHash(deviceId)) return res.status(404).json({ error: 'Not found' });
+        await ref.delete();   // communitySweep removes an orphaned Supabase picture later
+        await webDropImage(d.data().imageUrl);
         res.json({ ok: true });
     } catch (e) { console.warn('[community-web]', e.message); res.status(500).json({ error: 'Failed' }); }
 });
@@ -7331,7 +7394,7 @@ app.post('/api/community/web/review', async (req, res) => {
     try {
         const ref = gradDb.collection('circuits').doc(id), d = await ref.get();
         if (!d.exists || d.data().hiddenReason !== 'web_pending') return res.status(404).json({ error: 'Not found' });
-        if (action === 'delete') await ref.delete(); else await ref.update({ hidden: false, hiddenReason: '' });
+        if (action === 'delete') { await ref.delete(); await webDropImage(d.data().imageUrl); } else await ref.update({ hidden: false, hiddenReason: '' });
         res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: 'Failed' }); }
 });
