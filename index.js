@@ -1575,9 +1575,16 @@ const PROVIDER_MODELS = { gemini: GEMINI_MODELS, openai: OPENAI_MODELS, claude: 
 // Every Gemini model is free except gemini-4-neon, gemini-4-carbon and gemini-4-argon (paid: need a license + credits).
 // gemini-4-carbon / gemini-4-argon are served ONLY through the paid OpenRouter key, never the direct Gemini key.
 // Override: FREE_MODELS="gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-flash,gemini-4-hydrogen,gemini-3.8-live,gemini-3.8-live-extended-thinking"
-const OR_ONLY_MODELS = new Set(['gemini-4-carbon', 'gemini-4-argon']);
+// These models are always paid and must use OPENROUTER_PAID_API_KEY.
+// They are excluded from FREE_MODELS even if Render's FREE_MODELS env var lists them.
+const OR_ONLY_MODELS = new Set([
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+    'gemini-4-carbon',
+    'gemini-4-argon'
+]);
 const FREE_MODELS = new Set(
-    (process.env.FREE_MODELS || 'gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-flash,gemini-4-hydrogen,gemini-3.8-live,gemini-3.8-live-extended-thinking')
+    (process.env.FREE_MODELS || 'gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash,gemini-3.7-flash,gemini-3.8-live,gemini-3.8-live-extended-thinking')
         .split(',').map(x => x.trim()).filter(x => x && GEMINI_MODELS.includes(x) && !OR_ONLY_MODELS.has(x))
 );
 const isFreeModel = (provider, model) => {
