@@ -262,7 +262,11 @@ private suspend fun sendAccount(ctx: Context, googleToken: String, action: Strin
             c.setRequestProperty("Authorization", "Bearer $idToken")
             c.outputStream.use { it.write(body.toByteArray()) }
             when (c.responseCode) {
-                200 -> if (action == "unlink") t("حُذف الحساب", "Account deleted")
+                200 -> if (action == "unlink") {
+                    // حذف مستخدم Firebase نفسه (تطبيق "license" فقط، المستخدم المجهول لا يتأثر)
+                    if (runCatching { user?.delete()?.await() }.isSuccess) t("حُذف الحساب", "Account deleted")
+                    else t("فُصلت الأجهزة، لكن تعذر حذف الحساب", "Devices unlinked, but the account was not deleted")
+                }
                     else if (JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optBoolean("active")) t("رُبط اشتراكك ✅", "Pass linked ✅")
                     else t("رُبط الحساب، ولا يوجد اشتراك فعّال", "Account linked, no active pass")
                 404 -> t("لا يوجد اشتراك في هذا الحساب. اشترك أولاً ثم سجّل الدخول.", "No pass on this account. Buy first, then sign in.")
@@ -310,4 +314,10 @@ sub(os.path.join(ROOT, "app/build.gradle.kts"), '    implementation("com.google.
 os.makedirs(os.path.join(ROOT, "app/src/main/res/raw"), exist_ok=True)
 with open(os.path.join(ROOT, "app/src/main/res/raw/keep_google.xml"), "w", encoding="utf-8") as f:
     f.write('<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/default_web_client_id" />\n')
+# await() على مهام Firebase يحتاج kotlinx-coroutines-play-services
+G = os.path.join(ROOT, "app/build.gradle.kts")
+with open(G, encoding="utf-8") as f: g = f.read()
+if "kotlinx-coroutines-play-services" not in g:
+    A = '    implementation("com.google.android.gms:play-services-auth:21.2.0")\n'
+    sub(G, A, A + '    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")\n')
 print(">> Google account for the Pro pass added")
