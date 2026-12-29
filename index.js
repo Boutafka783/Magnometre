@@ -7211,8 +7211,7 @@ app.post('/api/maps/pair/create', async (req, res) => {
     if (!mapsPairLimiter.check(deviceId).allowed) return res.status(429).json({ error: 'Too many requests' });
     if (!db) return res.status(503).json({ error: 'DB not ready' });
     try {
-        const sub = await db.collection('map_subscriptions').doc(deviceId).get();
-        if (!sub.exists || !(Number(sub.data().expiresAt) > Date.now())) return res.status(404).json({ error: 'NO_SUBSCRIPTION' });
+        // no subscription needed: a browser that paid before linking moves its time to this phone
         const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
         const code = Array.from({ length: 8 }, () => chars[crypto.randomInt(chars.length)]).join('');
         await db.collection('map_pairs').doc(code).set({ phoneId: deviceId, expires: Date.now() + 10 * 60_000 });
@@ -7233,6 +7232,18 @@ app.post('/api/maps/pair/claim', async (req, res) => {
             const { phoneId } = p.data();
             const links = await tx.get(db.collection('map_links').where('phoneId', '==', phoneId).limit(10));
             const others = links.docs.filter(x => x.id !== deviceId).sort((a, b) => a.data().at - b.data().at);
+            // time bought by this browser before linking moves to the phone (all reads before any write)
+            const webRef = db.collection('map_subscriptions').doc(deviceId);
+            const phoneRef = db.collection('map_subscriptions').doc(phoneId);
+            const web = await tx.get(webRef);
+            const phone = await tx.get(phoneRef);
+            const now = Date.now();
+            const paidLeft = web.exists ? (Number(web.data().expiresAt) || 0) - now : 0;
+            if (paidLeft > 0) {
+                const from = Math.max(now, phone.exists ? Number(phone.data().expiresAt) || 0 : 0);
+                tx.set(phoneRef, { expiresAt: from + paidLeft, movedFrom: deviceId }, { merge: true });
+                tx.delete(webRef);
+            }
             while (others.length >= 2) tx.delete(others.shift().ref);   // 2 browsers per phone
             tx.set(db.collection('map_links').doc(deviceId), { phoneId, at: Date.now() });
             tx.delete(ref);
