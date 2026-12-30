@@ -479,14 +479,38 @@ app.use(async (req, res, next) => {
         const status = res.statusCode, type = String(res.getHeader('content-type') || 'application/json');
         (async () => {
             if (status >= 400) return ref.delete();
+            const owner = String((req.body && req.body.deviceId) || '');
             const stored = size <= IDEM_MAX_BYTES && await sjPut('idem', id, { status, type }, Buffer.concat(chunks));
-            await ref.set({ state: stored ? 'done' : 'ran', expireAt: new Date(Date.now() + 60 * 60_000) });
+            await ref.set({ state: stored ? 'done' : 'ran', owner, expireAt: new Date(Date.now() + 60 * 60_000) });
         })().catch(e => console.warn('[idempotency] save failed:', e.message));
         return end(c, enc, cb);
     };
     next();
 });
 /* IDEMPOTENCY_END */
+
+// ZV-PENDING-REPLY: read a stored reply again. Never runs a model and never charges.
+app.post('/api/result', async (req, res) => {
+    const { path, requestId, deviceId } = req.body || {};
+    if (!db) return res.status(503).json({ error: 'Service not ready' });
+    if (!/^\/api\/ai\/(chat|circuit|lab)$/.test(path || '') || !/^[A-Za-z0-9-]{16,64}$/.test(requestId || '') || !isValidDeviceId(deviceId))
+        return res.status(400).json({ error: 'Invalid request' });
+    try {
+        const id = crypto.createHash('sha256').update(`${path}|${requestId}`).digest('hex');
+        const snap = await db.collection('request_ids').doc(id).get();
+        if (!snap.exists) return res.json({ state: 'none' });
+        const d = snap.data();
+        if (d.state === 'pending') return res.json({ state: 'pending' });
+        if (d.state !== 'done' || d.owner !== deviceId) return res.json({ state: 'none' });
+        const saved = await sjGet('idem', id);
+        if (!saved) return res.json({ state: 'none' });
+        const text = String(JSON.parse(saved.buf.toString('utf8')).text || '');
+        return res.json(text ? { state: 'done', text } : { state: 'none' });
+    } catch (e) {
+        console.warn('[result] read failed:', e.message);
+        return res.status(500).json({ error: 'read failed' });
+    }
+});
 
 // Diagnostics: every rejected API request (4xx/5xx) leaves one line in the logs with the error code the app got,
 // e.g. "[req] POST /api/ai/browse -> 402 PAYMENT_REQUIRED:paid_model". Without this, silent rejections are invisible.
@@ -11142,6 +11166,8 @@ const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`🌐 Trust proxy: enabled (req.ip is real client IP)`);
     console.log('💳 Zevorix payments: fixed (no Firebase switch) — free: Gemini 3.1/3.5 chat + web search + link browsing + Agnes/HF images; paid: other models, Gemini images, video, music');
 });
+// CODE_AGENT: Node cuts any request after 5 minutes by default, too short for a big upload on mobile data.
+httpServer.requestTimeout = 60 * 60000;
 
 // Live voice: relay used by the app (/api/live). Replaces the old attachLiveVoice (/api/ai/live).
 try {
