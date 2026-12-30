@@ -9813,5 +9813,17 @@ _map_replace(_CS, 'onClick = { if (safety.termsAccepted) showForm = true else sh
     'onClick = { if (postLocked) io.mycompany.gradiometer.pro.ProNav.request = true else if (safety.termsAccepted) showForm = true else showTerms = true },')
 
 
+# ترتيب التبويبات مثل واجهة الموقع (عرض فقط؛ أرقام التبويبات لا تتغير)
+_K = "app/src/main/java/io/mycompany/gradiometer/MainActivity.kt"
+for _old, _new in [
+    ("ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {",
+     "val tabOrder = listOf(0, 1, 2, 4, 3, 6, 7, 8, 5)\n                        ScrollableTabRow(selectedTabIndex = tabOrder.indexOf(tab) + 1, edgePadding = 0.dp) {"),
+    ("TAB_TITLES.forEachIndexed { i, title ->",
+     "tabOrder.forEach { i ->\n                                val title = TAB_TITLES[i]"),
+]:
+    assert FILES[_K].count(_old) == 1, _old
+    FILES[_K] = FILES[_K].replace(_old, _new)
+
+
 if __name__ == "__main__":
     main()
