@@ -4246,7 +4246,7 @@ app.post('/api/ai/tts', async (req, res) => {
         let payload, contentType, ttsVoice, ttsEngine, sampleRate = null, orTts = null;
         if (orOnly()) {
             ttsVoice = resolveTtsVoice(voiceId);
-            const model = process.env.OR_TTS_MODEL || 'google/gemini-3.8-flash-lite-tts';
+            const model = process.env.OR_TTS_MODEL || 'google/gemini-3.8-flash-tts';
             const r = await fetchWithTimeout('https://openrouter.ai/api/v1/audio/speech', { method: 'POST',
                 headers: { 'Authorization': `Bearer ${orKey()}`, 'Content-Type': 'application/json' },
                 body: JSON.stringify({ model, input: cleanText, voice: ttsVoice, response_format: 'pcm' }) }, 60_000);
@@ -4401,6 +4401,7 @@ async function whisperTranscribe(audio, mime, ext, language, prompt, licensed) {
     const attempts = [];
     if (GROQ_API_KEYS.length && !orOnly()) for (const m of WHISPER_GROQ_MODELS) attempts.push({ provider: 'groq', model: m });
     const oa = openaiSttTarget(licensed);
+    if (oa && oa.url.includes('openrouter.ai')) attempts.push({ provider: 'openai', model: process.env.OR_STT_MODEL || 'openai/gpt-transcribe', format: 'json' });
     if (oa) attempts.push({ provider: 'openai', model: oa.model });
     if (attempts.length === 0) { const e = new Error('STT_NOT_CONFIGURED'); e.code = 'STT_NOT_CONFIGURED'; throw e; }
     let lastErr = null;
@@ -4413,7 +4414,7 @@ async function whisperTranscribe(audio, mime, ext, language, prompt, licensed) {
             const form = new FormData();
             form.append('file', new Blob([audio], { type: mime }), 'speech.' + ext);
             form.append('model', a.model);
-            form.append('response_format', 'verbose_json');   // segments carry no_speech_prob / avg_logprob (used to drop silence)
+            form.append('response_format', a.format || 'verbose_json');   // segments carry no_speech_prob / avg_logprob (used to drop silence)
             form.append('temperature', '0');
             if (language) form.append('language', language);
             if (prompt) form.append('prompt', prompt);
@@ -5129,7 +5130,8 @@ app.post('/api/translate-video', upload.single('video'), async (req, res) => {
         try {
             const wav = trPath.join(dir, 'a.wav');
             await trRun(['-y', '-i', src, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav], { timeout: 120_000 });
-            stt = await trTranscribe(await fs.promises.readFile(wav), isValidLicenseKey(licenseKey), spent);
+            const wavBuf = await fs.promises.readFile(wav);
+            stt = await orLicense.run(true, () => trTranscribe(wavBuf, true, spent));
         } catch (e) {
             console.warn('[translate] STT FAILED: ' + String((e && e.message) || e).slice(0, 300));
             try { await failJob(jobId, `translate stt failed: ${e && e.message}`); } catch (_) {}
@@ -5142,7 +5144,7 @@ app.post('/api/translate-video', upload.single('video'), async (req, res) => {
 
         res.status(200).json({ status: 'started', remaining: charge.remaining, cost: tp.cost, seconds: tp.seconds, detectedLanguage: stt.language || null });
         handedOff = true;
-        runTranslateJob({ dir, src, info, segments: stt.segments, lang, mode, voiceSel, origVol, deviceId, jobId, licenseKey, spent })
+        orLicense.run(true, () => runTranslateJob({ dir, src, info, segments: stt.segments, lang, mode, voiceSel, origVol, deviceId, jobId, licenseKey, spent }))
             .catch(err => {
                 console.error('Translate/Dub Error:', err.message);
                 return handleFailure(jobId, deviceId, 'video', `Translate failed: ${err.message}`, 'Translation failed');
@@ -10847,6 +10849,120 @@ function liveSystemText(lang) {
         'if the user interrupts you, stop at once and listen.';
 }
 
+// PAID_LIVE_V1: licensed live voice runs on OpenRouter Realtime; points follow the running cost OpenRouter reports.
+const OR_LIVE_MODEL = (process.env.OR_LIVE_MODEL || 'openai/gpt-realtime-2.1').trim();
+const LIVE_MIN_CREDITS = Math.max(1, parseInt(process.env.LIVE_MIN_CREDITS || '', 10) || 3);
+
+async function liveLicensed(licenseKey, deviceId) {
+    if (!OR_PAID || !firebaseReady || isFreeKey(licenseKey) || !isValidLicenseKey(licenseKey)) return false;
+    try {
+        const doc = await db.collection('licenses').doc(licenseKey).get();
+        const d = doc.exists ? doc.data() : null;
+        return !!d && (d.credits || 0) >= LIVE_MIN_CREDITS && !(d.billingDebtPoints > 0) && licenseAllows(d, deviceId);
+    } catch (e) { console.warn('[live] license check:', e.message); return false; }
+}
+
+async function chargeLiveUsage(licenseKey, deltaUsd) {
+    const { accrueCharge } = require('./billing_core');
+    const billed = calculateBilling(deltaUsd, CREDIT_USD, BILLING_MARGIN_PERCENT).billedCostUsd;
+    const ref = db.collection('licenses').doc(licenseKey);
+    const inc = (n) => admin.firestore.FieldValue.increment(n);
+    return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return { remaining: 0, points: 0 };
+        const d = snap.data();
+        const a = accrueCharge(d.billingCarryUsd, billed, CREDIT_USD);
+        const balance = Math.max(0, d.credits || 0);
+        const take = Math.min(a.points, balance);
+        tx.update(ref, { billingCarryUsd: a.carryUsd, ...(take ? { credits: inc(-take) } : {}),
+            ...(a.points > take ? { billingDebtPoints: inc(a.points - take) } : {}) });
+        return { remaining: balance - take, points: take };
+    });
+}
+
+// The phone and the site send 16 kHz PCM; OpenAI Realtime wants 24 kHz.
+function pcm16to24(buf) {
+    const n = buf.length >> 1, m = Math.floor(n * 3 / 2), out = Buffer.alloc(m * 2);
+    for (let i = 0; i < m; i++) {
+        const x = i * 2 / 3, a = Math.floor(x), b = Math.min(n - 1, a + 1), f = x - a;
+        out.writeInt16LE(Math.round(buf.readInt16LE(a * 2) * (1 - f) + buf.readInt16LE(b * 2) * f), i * 2);
+    }
+    return out;
+}
+
+function openPaidLive({ licenseKey, deviceId, voice, lang, sendJson, sendAudio, onReady, onFail, onFallback }) {
+    let ready = false, stopped = false, charged = 0, costSeen = false, replies = 0, points = 0, chain = Promise.resolve();
+    const up = new WSLib('wss://openrouter.ai/api/alpha/realtime?model=' + encodeURIComponent(OR_LIVE_MODEL),
+        { headers: { Authorization: 'Bearer ' + OR_PAID } });
+    const send = (o) => { if (up.readyState === 1) up.send(JSON.stringify(o)); };
+    const giveUp = () => {   // never got ready: nothing was used, continue on the free route
+        if (ready || stopped) return;
+        stopped = true; clearTimeout(timer);
+        try { up.close(); } catch (_) {}
+        onFallback();
+    };
+    const timer = setTimeout(giveUp, 8000);
+    const finish = () => {
+        try { up.close(); } catch (_) {}
+        chain.then(() => {
+            if (!costSeen && replies) console.error('[billing] live: replies without a cost report:', replies);
+            if (!costSeen) return;
+            return db.collection('billing_ledger').doc().set({ deviceId, licenseHash: billingUserHash(licenseKey),
+                provider: 'openrouter', model: OR_LIVE_MODEL, type: 'live', actualCostUsd: charged, deductedPoints: points,
+                status: 'settled', createdAt: admin.firestore.FieldValue.serverTimestamp() });
+        }).catch(e => console.error('[billing] live ledger:', e.message));
+    };
+    up.on('open', () => send({ type: 'session.update', session: {
+        type: 'realtime', instructions: liveSystemText(lang), output_modalities: ['audio'],
+        audio: {
+            input: { format: { type: 'audio/pcm', rate: 24000 }, transcription: { model: 'gpt-transcribe' },
+                turn_detection: { type: 'server_vad', silence_duration_ms: LIVE_SILENCE_MS, prefix_padding_ms: 300 } },
+            output: { format: { type: 'audio/pcm', rate: 24000 }, voice },
+        },
+    } }));
+    up.on('message', (raw) => {
+        let m;
+        try { m = JSON.parse(raw.toString()); } catch (_) { return; }
+        if (m.type === 'openrouter.session.cost') {
+            const total = Number(m.cost_dollars);
+            if (!Number.isFinite(total) || total < 0) return;
+            costSeen = true;
+            const delta = total - charged;
+            if (delta <= 0) return;
+            charged = total;
+            chain = chain.then(() => chargeLiveUsage(licenseKey, delta)).then(r => {
+                points += r.points;
+                if (r.remaining <= 0 && !stopped) onFail('out_of_credits');
+            }).catch(e => { console.error('[billing] live charge failed:', e.message); if (!stopped) onFail('billing_unavailable'); });
+            return;
+        }
+        if (stopped) return;   // only the last cost report matters after hang-up
+        if (m.type === 'session.updated' && !ready) { ready = true; clearTimeout(timer); onReady(OR_LIVE_MODEL); }
+        else if (m.type === 'response.output_audio.delta' && m.delta) sendAudio(Buffer.from(m.delta, 'base64'));
+        else if (m.type === 'response.output_audio_transcript.delta' && m.delta) sendJson({ type: 'model_text', text: m.delta });
+        else if (m.type === 'conversation.item.input_audio_transcription.completed' && m.transcript) sendJson({ type: 'user_text', text: m.transcript });
+        else if (m.type === 'input_audio_buffer.speech_started') sendJson({ type: 'interrupted' });
+        else if (m.type === 'response.done') {
+            sendJson({ type: 'turn_complete' });
+            if (++replies >= 3 && !costSeen) onFail('billing_unavailable');   // never talk for free on the paid key
+        } else if (m.type === 'error') {
+            console.warn('[live] paid error: ' + JSON.stringify(m.error || {}).slice(0, 250));
+            if (!ready && !['session_option_ignored'].includes(m.error && m.error.code)) giveUp();
+        }
+    });
+    up.on('error', (e) => { console.warn('[live] paid upstream: ' + String((e && e.message) || '').slice(0, 160)); giveUp(); });
+    up.on('close', () => { if (!ready) giveUp(); else if (!stopped) onFail('upstream_closed'); });
+    return {
+        audio: (data) => send({ type: 'input_audio_buffer.append', audio: pcm16to24(data).toString('base64') }),
+        text: (t) => { send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: t }] } }); send({ type: 'response.create' }); },
+        stop: () => {
+            if (stopped) return;
+            stopped = true; clearTimeout(timer);
+            setTimeout(finish, 2500);   // wait for the last cost report
+        },
+    };
+}
+
 function attachLiveVoice(httpServer) {
     if (!WSLib) return;
     const wss = new WSLib.WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
@@ -10857,7 +10973,7 @@ function attachLiveVoice(httpServer) {
 
     wss.on('connection', (client, req) => {
         const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
-        let upstream = null, started = false, ready = false, closed = false, deviceKey = null, maxTimer = null;
+        let upstream = null, paid = null, started = false, ready = false, closed = false, deviceKey = null, maxTimer = null;
         const sendJson = (o) => { try { if (client.readyState === 1) client.send(JSON.stringify(o)); } catch (_) {} };
         const closeAll = (code, reason) => {
             if (closed) return;
@@ -10865,6 +10981,7 @@ function attachLiveVoice(httpServer) {
             clearTimeout(startTimer); clearTimeout(maxTimer);
             if (deviceKey && liveSessions.get(deviceKey) === client) liveSessions.delete(deviceKey);
             try { if (upstream) upstream.close(); } catch (_) {}
+            if (paid) paid.stop();
             try { client.close(code, String(reason || '').slice(0, 100)); } catch (_) {}
         };
         const fail = (reason) => { sendJson({ type: 'error', reason }); closeAll(1011, reason); };
@@ -10954,12 +11071,24 @@ function attachLiveVoice(httpServer) {
                     closeAll(1000, 'upstream_closed');
                 });
             };
-            connect(0);
+            liveLicensed(licenseKey, deviceId).then((licensed) => {
+                if (closed) return;
+                if (!licensed) return connect(0);
+                const male = ['Charon', 'Puck', 'Orus', 'Fenrir', 'Achird'].includes(voice);
+                paid = openPaidLive({
+                    licenseKey, deviceId, voice: male ? 'cedar' : 'marin', lang: msg.lang, sendJson,
+                    sendAudio: (buf) => { try { if (client.readyState === 1) client.send(buf, { binary: true }); } catch (_) {} },
+                    onReady: (model) => { ready = true; sendJson({ type: 'ready', model }); },
+                    onFail: fail,
+                    onFallback: () => { paid = null; if (!closed) connect(0); },
+                });
+            });
         };
 
         client.on('message', (data, isBinary) => {
             if (isBinary) {
-                if (ready && upstream && upstream.readyState === 1) {
+                if (paid) { if (ready) paid.audio(data); }
+                else if (ready && upstream && upstream.readyState === 1) {
                     upstream.send(JSON.stringify({ realtimeInput: { audio: { data: Buffer.from(data).toString('base64'), mimeType: 'audio/pcm;rate=16000' } } }));
                 }
                 return;
@@ -10968,7 +11097,8 @@ function attachLiveVoice(httpServer) {
             try { msg = JSON.parse(data.toString()); } catch (_) { return; }
             if (!msg || typeof msg !== 'object') return;
             if (msg.type === 'start' && !started) { started = true; begin(msg); return; }
-            if (msg.type === 'text' && ready && upstream && upstream.readyState === 1) {
+            if (msg.type === 'text' && paid) { const t = String(msg.text || '').slice(0, 2000); if (ready && t.trim()) paid.text(t); }
+            else if (msg.type === 'text' && ready && upstream && upstream.readyState === 1) {
                 const t = String(msg.text || '').slice(0, 2000);
                 if (t.trim()) upstream.send(JSON.stringify({ realtimeInput: { text: t } }));
             }
