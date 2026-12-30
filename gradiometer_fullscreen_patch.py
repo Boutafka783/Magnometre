@@ -81,6 +81,16 @@ internal fun FullscreenDialog(
         val view = LocalView.current
         SideEffect {
             val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+            window.setLayout(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
             WindowCompat.getInsetsController(window, view).apply {
                 systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 hide(WindowInsetsCompat.Type.systemBars())
@@ -177,7 +187,22 @@ def live(s):
             ".background(ProMapBg), gestures = true, background = ProMapBg) " + s[brace:])
 
 
+def fill_screen(s):
+    """في وضع التكبير: النسب الحقيقية للأرض دائماً (بلا قصّ 0.6–1.6 وبلا تمديد)."""
+    old = "val aspect = (if (state.turns % 2 == 0) raw else 1f / raw).coerceIn(0.6f, 1.6f)"
+    need(s, old)
+    return s.replace(old, "val trueAspect = if (state.turns % 2 == 0) raw else 1f / raw\n"
+                     "                val aspect = if (fullMap) trueAspect else trueAspect.coerceIn(0.6f, 1.6f)", 1)
+
+
 def survey(s):
+    s = fill_screen(s)
+    for imp in ("layout.padding", "layout.fillMaxSize"):
+        line = "import androidx.compose.foundation." + imp + "\n"
+        if line not in s:
+            s = s.replace("import ", line + "import ", 1)
+    if "import androidx.compose.ui.unit.dp\n" not in s:
+        s = s.replace("import ", "import androidx.compose.ui.unit.dp\nimport ", 1)
     # الزر في سطر أزرار الخريطة حتى لا يظهر داخل الصورة المحفوظة
     row = need(s, 'MapButton(if (view3d) "2D" else "3D")')
     s = s[:row] + 'MapButton(tr("⛶ تكبير", "⛶ Full screen")) { fullMap = true }\n            ' + s[row:]
@@ -190,7 +215,7 @@ def survey(s):
     new = (
         "val mapContent: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = " + body + "\n"
         "        Box(\n            " + marker + ",\n            content = mapContent\n        )\n"
-        "        if (fullMap) FullscreenDialog(false, Color(0xFF070B18), { fullMap = false }, mapContent)"
+        "        if (fullMap) FullscreenDialog(false, Color(0xFF070B18), { fullMap = false }) { Box(Modifier.fillMaxSize().padding(top = 52.dp), content = mapContent) }"
     )
     s = s[:box] + new + s[end:]
     col = need(s, "    Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {")
