@@ -22,8 +22,8 @@ for path in paths:
             name = match.group(1)
             text = match.group(2)
             
-            # إذا كان النص يحتوي على % ولا يحتوي على متغيرات مثل %1$s
-            if '%' in text and not re.search(r'%\d+\$[sd]', text):
+            # إذا كان النص يحتوي على % ولا يحتوي على متغيرات مثل %1$s أو %1$.1f أو %d
+            if '%' in text and not re.search(r'%(\d+\$)?[-#+0,(]*\d*(\.\d+)?[sdfxXc]', text):
                 text = text.replace('%', '%%')
                 return f'<string name="{name}" formatted="false">{text}</string>'
             
