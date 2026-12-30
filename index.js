@@ -10472,12 +10472,12 @@ const AGENT_TOOLS = {
     save_project: {
         free: true, confirm: false,
         en: 'Saves the design of an OPEN lab to the phone (Download/Zevorix). Call open_lab first if needed.',
-        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'flight'] }, name: { type: 'text', required: true, max: 60 } }
+        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'flight', 'arch', 'robot'] }, name: { type: 'text', required: true, max: 60 } }
     },
     open_project: {
         free: true, confirm: true,
         en: 'Loads a saved project back into an OPEN lab. Call list_files to get names (name.lab.zvproj); pass only the name part and the lab.',
-        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'flight'] }, name: { type: 'text', required: true, max: 60 } }
+        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'flight', 'arch', 'robot'] }, name: { type: 'text', required: true, max: 60 } }
     },
     list_files: {
         free: true, confirm: false,
@@ -10774,10 +10774,25 @@ app.post('/api/agent/step', async (req, res) => {
     if (step >= maxSteps) return res.json({ ok: true, type: 'final', text: '', limit: true });
     const lastStep = step === maxSteps - 1;
 
-    const WEB_AGENT_TOOLS = ['open_lab', 'lab_task', 'read_lab', 'web_search', 'search_info', 'generate_image', 'generate_video', 'generate_music'];
+    const WEB_AGENT_TOOLS = ['open_lab', 'lab_task', 'read_lab', 'web_search', 'search_info', 'generate_image', 'generate_video', 'generate_music',
+        'save_project', 'open_project', 'list_files', 'save_file', 'read_file'];
     const all = agentAllowedTools(licensed);
     const allowed = phone ? { open_app: AGENT_TOOLS.open_app, ...AGENT_PHONE_TOOLS }
         : body.web === true ? Object.fromEntries(WEB_AGENT_TOOLS.filter(k => all[k]).map(k => [k, all[k]])) : all;
+    // On the website these files live in the user's browser, not on a phone.
+    if (body.web === true && !phone) {
+        const webText = {
+            save_project: 'Saves the design of an OPEN lab in this browser. Call open_lab first if needed.',
+            open_project: 'Loads a project saved in this browser back into its lab. Call list_files to get names (name.lab.zvproj); pass only the name part and the lab.',
+            list_files: 'Lists the projects and files saved in this browser.',
+            save_file: 'Saves a text file in this browser.'
+        };
+        for (const [k, en] of Object.entries(webText)) {
+            if (!allowed[k]) continue;
+            const args = allowed[k].args.lab ? { ...allowed[k].args, lab: { ...allowed[k].args.lab, values: ['circuit', 'mech', 'flight', 'arch', 'robot'] } } : allowed[k].args;
+            allowed[k] = { ...allowed[k], en, args };
+        }
+    }
     const systemPrompt = (phone ? agentPhonePrompt(allowed, lang, lastStep) : agentSystemPrompt(allowed, lang, lastStep))
         + (body.web === true && !phone ? '\nYou are running on the Zevorix WEBSITE, not the Android app. Only the listed tools exist; ignore any mention of other tools.' : '');
     const callModel = (messages) => handleChatCore({
