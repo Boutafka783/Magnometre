@@ -5785,9 +5785,10 @@ async function generateVideoWithAgnes(prompt, deviceId, jobId) {
     // Agnes answers HTTP 503 "video_queue_full" (or 429) when its free queue is busy: wait and retry
     // before giving up. Gemini Omni / Replicate stay PAID-only (generateVideoPaidChain) and are never used here.
     let key = null, created = null;
+    const enPrompt = await hfEnglishPrompt(prompt); // Arabic prompts must be rewritten in English first
     for (let attempt = 0; ; attempt++) {
         key = agnesNextKey();
-        try { created = await agnesCreate(key, prompt); break; }
+        try { created = await agnesCreate(key, enPrompt); break; }
         catch (e) {
             if (attempt >= AGNES_VIDEO_RETRIES || !/HTTP (429|503)/.test(String(e.message || ''))) throw e;
             const wait = Math.min(15_000 * (attempt + 1), 60_000);
