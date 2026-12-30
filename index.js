@@ -2003,6 +2003,13 @@ async function orRequest(provider, model, messages, systemPrompt, attachments, s
     const body = { model: modelId, messages: [{ role: 'system', content: systemPrompt }, ...msgs], max_tokens: maxTokens };
     if (stream) { body.stream = true; body.stream_options = { include_usage: true }; }
     if (webSearch) body.plugins = [{ id: 'web' }];
+    // CLAUDE_CACHE_V1: the same file / instructions / history are billed at the cheap cache-read price on the next turn.
+    // Skipped for short requests: a cache write costs more than plain input.
+    if (provider === 'claude' && String(systemPrompt).length + msgs.reduce((s, m) => s + JSON.stringify(m.content).length, 0) > 8000) {
+        body.cache_control = { type: 'ephemeral' };   // follows the end of the conversation
+        // Second breakpoint on the system prompt (holds the open file): still hits after old messages drop out.
+        if (systemPrompt) body.messages[0].content = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
+    }
     const res = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', headers: { 'Authorization': `Bearer ${orKey()}`, 'Content-Type': 'application/json', 'X-Title': 'Zevorix' }, body: JSON.stringify(body), signal });
     if (!res.ok) throw new Error(`${provider} ${res.status}: ${(await res.text()).slice(0, 200)}`);
     return res;
