@@ -4597,8 +4597,9 @@ app.post(['/api/generate-video', '/api/generate-music'], async (req, res) => {
         const licensed = type === 'video' && useOmni(GEMINI_VIDEO_MODEL) && body.model !== 'replicate' && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
         if (!licensed && type === 'video' && !((await creditsIfLicensed(licenseKey, deviceId)) > 0) && useFreeVideo(freeModel) && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
-            res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
-            runFreeVideo({ prompt, deviceId, model: freeModel });
+            const webJob = await openWebFreeJob(deviceId);
+            res.status(200).json({ status: 'started', jobId: webJob ? webJob.id : null, remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
+            closeWebFreeJob(webJob, deviceId, runFreeVideo({ prompt, deviceId, model: freeModel }));
             return;
         }
         // Music: the first track of each device is free too (Hugging Face Spaces only). After that: license + credits.
@@ -4647,7 +4648,7 @@ app.post('/api/edit-video', upload.single('video'), async (req, res) => {
     try {
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
         const { remaining, jobId } = await deductCredits(licenseKey, deviceId, cost, 'video', prompt);
-        res.status(200).json({ status: 'started', jobId: OR_PAID ? jobId : null, remaining, cost, quality: vp.quality, seconds: vp.seconds });
+        res.status(200).json({ status: 'started', jobId: OR_PAID || deviceId.startsWith('zvweb_') ? jobId : null, remaining, cost, quality: vp.quality, seconds: vp.seconds });
         orVideoOpts.run({ ...vp, requestId: jobId }, async () => (OR_PAID || useOmni(body.model)) ? editVideoWithOmni(file, prompt, deviceId, jobId) : processVideoEdit(file, prompt, deviceId, jobId)).catch(err => {
             console.error('Edit Video Error:', err.message);
             handleFailure(jobId, deviceId, 'video', `Edit failed: ${err.message}`, 'Edit failed');
@@ -4709,8 +4710,9 @@ app.post('/api/generate-video-ref', upload.fields([{ name: 'image', maxCount: 1 
         const licensed = omniReady() && (await creditsIfLicensed(licenseKey, deviceId)) >= cost;
         if (!licensed && !((await creditsIfLicensed(licenseKey, deviceId)) > 0) && HF_REF_VIDEOS.length > 0 && !advanced && await claimVideoTrial(req.ip, deviceId)) {
             const remaining = await creditsIfLicensed(licenseKey, deviceId);
-            res.status(200).json({ status: 'started', remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
-            runRefsFree({ image, audio, prompt, deviceId });
+            const webJob = await openWebFreeJob(deviceId);
+            res.status(200).json({ status: 'started', jobId: webJob ? webJob.id : null, remaining, free: true, cost: 0, quality: vp.quality, seconds: vp.seconds });
+            closeWebFreeJob(webJob, deviceId, runRefsFree({ image, audio, prompt, deviceId }));
             return;
         }
         if (!isValidLicenseKey(licenseKey)) return res.status(402).json({ error: 'PAYMENT_REQUIRED', reason: 'paid_feature', feature: 'video' });
@@ -6244,13 +6246,14 @@ async function runRefsFree({ image, audio, prompt, deviceId }) {
             (inp.includes('{audio}') && !audio && !inp.includes('{image}'))) continue;
         try {
             await generateVideoFromRefsWithHf(entry, image, audio, prompt, deviceId, '');
-            return;
+            return true;
         } catch (e) {
             console.error(`HF refs ${entry.id} failed, trying next:`, String(e.message || '').slice(0, 200));
         }
     }
     await releaseVideoTrial(deviceId);
-    return handleFailure('', deviceId, 'video', 'All free providers failed', 'Generation failed');
+    await handleFailure('', deviceId, 'video', 'All free providers failed', 'Generation failed');
+    return false;
 }
 
 console.log(`🎞️ Free image/audio video Spaces: [${HF_REF_VIDEOS.map(x => x.id).join(', ')}] then Gemini Omni${HF_TOKEN ? ' (HF token ✓)' : ' (HF token ✗)'}`);
@@ -6400,9 +6403,31 @@ console.log(`🖼️ Free image: Agnes=${AGNES_API_KEYS.length ? '✓ ' + AGNES_
 // Order of the free providers. Hugging Face Spaces go FIRST by default because Agnes' queue is often full and its
 // retries can take several minutes. FREE_VIDEO_FIRST=agnes restores the old order (Agnes, then Hugging Face).
 const FREE_VIDEO_FIRST = (process.env.FREE_VIDEO_FIRST || 'hf').trim().toLowerCase();
+// The website has no FCM, so a free web video also gets a job record that /api/video-job can report.
+async function openWebFreeJob(deviceId) {
+    if (!firebaseReady || !deviceId.startsWith('zvweb_')) return null;
+    try {
+        const ref = db.collection('jobs').doc();
+        await ref.set({ deviceId, type: 'video', status: 'pending', free: true, cost: 0,
+            createdAt: admin.firestore.FieldValue.serverTimestamp() });
+        return ref;
+    } catch (e) { console.error('[web-job] open:', e.message); return null; }
+}
+
+async function closeWebFreeJob(ref, deviceId, run) {
+    const ok = await run.catch(e => { console.error('[web-job] run:', e.message); return false; });
+    if (!ref) return;
+    try {
+        if (!ok) return await ref.update({ status: 'failed' });
+        const snap = await db.collection('videos').doc(deviceId).collection('items').orderBy('createdAt', 'desc').limit(1).get();
+        const url = snap.docs[0] && snap.docs[0].data().url;
+        await ref.update(url ? { status: 'completed', videoUrl: url } : { status: 'failed' });
+    } catch (e) { console.error('[web-job] close:', e.message); }
+}
+
 async function runFreeVideo({ prompt, deviceId, model }) {
     if (useLongVideo(deviceId)) {
-        try { await generateLongVideoHf(prompt, deviceId, ''); return; }
+        try { await generateLongVideoHf(prompt, deviceId, ''); return true; }
         catch (e) { console.error('Long video failed, trying the normal free chain:', e.message); }
     }
     const hf = hfSelect(model).map(entry => [`HF:${entry.id}`, (p, d, j) => generateVideoWithHf(p, d, j, entry)]);
@@ -6411,13 +6436,14 @@ async function runFreeVideo({ prompt, deviceId, model }) {
     for (const [name, fn] of free) {
         try {
             await fn(prompt, deviceId, '');
-            return;
+            return true;
         } catch (e) {
             console.error(`${name} failed, trying next:`, e.message);
         }
     }
     await releaseVideoTrial(deviceId);
-    return handleFailure('', deviceId, 'video', 'All free providers failed', 'Generation failed');
+    await handleFailure('', deviceId, 'video', 'All free providers failed', 'Generation failed');
+    return false;
 }
 
 // One free video per device per UTC day, stored in Firestore (survives restarts). The IP limit slows down fake device ids.
@@ -6671,7 +6697,8 @@ app.post('/webhook/replicate', async (req, res) => {
             url: signedUrl, prompt: prompt || '', createdAt: admin.firestore.FieldValue.serverTimestamp()
         });
         if (jobId) await db.collection('jobs').doc(jobId).update({
-            status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp()
+            status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp(),
+            ...(type === 'video' ? { videoUrl: signedUrl } : {})
         }).catch(() => {});
         await sendNotification(deviceId, `${type}_ready`, { url: signedUrl, prompt: String(prompt || '') });
     } catch (err) {
