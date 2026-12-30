@@ -10468,6 +10468,32 @@ const AGENT_TOOLS = {
         en: 'Opens a website in the in-app browser with a step-by-step guide panel. Use it when the user wants to do something on a website (publish a site, create an account, get an API key, order parts). url must be a full https address of the official site; goal describes what the user wants to achieve there.',
         args: { url: { type: 'text', required: true, max: 300 }, goal: { type: 'text', required: true, max: 400 } }
     },
+    /* ZV-PHONE-FILES */
+    save_project: {
+        free: true, confirm: false,
+        en: 'Saves the design of an OPEN lab to the phone (Download/Zevorix). Call open_lab first if needed.',
+        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'flight'] }, name: { type: 'text', required: true, max: 60 } }
+    },
+    open_project: {
+        free: true, confirm: true,
+        en: 'Loads a saved project back into an OPEN lab. Call list_files to get names (name.lab.zvproj); pass only the name part and the lab.',
+        args: { lab: { type: 'enum', required: true, values: ['circuit', 'mech', 'flight'] }, name: { type: 'text', required: true, max: 60 } }
+    },
+    list_files: {
+        free: true, confirm: false,
+        en: 'Lists the files this app saved in Download/Zevorix on the phone.',
+        args: {  }
+    },
+    save_file: {
+        free: true, confirm: false,
+        en: 'Saves a text file in Download/Zevorix on the phone.',
+        args: { name: { type: 'text', required: true, max: 60 }, content: { type: 'text', required: true, max: 6000, multiline: true } }
+    },
+    read_file: {
+        free: true, confirm: false,
+        en: 'Reads a text file that list_files returned.',
+        args: { name: { type: 'text', required: true, max: 90 } }
+    },
     open_app: {
         free: true, confirm: false,
         en: 'Launches an installed phone app by its name.',
@@ -10530,7 +10556,7 @@ function agentValidateArgs(spec, raw) {
             v = String(v).toLowerCase().trim();
             if (!def.values.includes(v)) return { ok: false, error: 'argument "' + name + '" must be one of: ' + def.values.join(', ') };
         } else {
-            v = String(v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, def.max || 300);
+            v = String(v).replace(def.multiline ? /[\u0000-\u0008\u000b-\u001f]/g : /[\u0000-\u001f]/g, ' ').trim().slice(0, def.max || 300);
             if (!v && def.required) return { ok: false, error: 'argument "' + name + '" is empty' };
         }
         if (v !== '') out[name] = v;
