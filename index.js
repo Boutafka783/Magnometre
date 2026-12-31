@@ -5223,6 +5223,12 @@ registerRepoAgent(app, OR_PAID
     ? { apiKey: OR_PAID, apiUrl: 'https://openrouter.ai/api/v1/messages', resolveModel: (m) => orModelId('claude', m) }
     : { apiKey: CLAUDE_API_KEY });
 
+// ── قناة الاستخبارات ──
+require('./intel').register(app, {
+    getDb: () => (firebaseReady ? db : null), isSafeUrl: isSafeRemoteUrl, getGeminiKey: () => getNextGeminiKey(),
+    licenseAllows, isValidDeviceId, isValidLicenseKey
+});
+
 app.use((err, req, res, next) => {
     if (err instanceof multer.MulterError) {
         if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'Video too large (max 100MB)' });
