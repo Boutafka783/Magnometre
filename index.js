@@ -6002,29 +6002,50 @@ const HF_NON_ENGLISH_RE = /[\u0370-\u1FFF\u3000-\u9FFF\uAC00-\uD7AF]/;   // Gree
 async function hfEnglishPrompt(prompt, kind = 'video') {
     const text = String(prompt || '').trim();
     if (!HF_TRANSLATE || !text || !HF_NON_ENGLISH_RE.test(text)) return text;
-    const key = getNextGeminiKey();
-    if (!key) return text;
-    try {
+    const system = kind === 'music' ? 'Rewrite the user request as ONE English text-to-music prompt (at most 40 words): genre, mood, tempo, main instruments, and whether it is instrumental or has vocals. Drop command words such as "generate a song". Keep the style exactly as requested. Output only the prompt, with no quotes or explanation.' : 'Rewrite the user request as ONE English text-to-video prompt (at most 60 words): the main subject, what it does, the setting, camera movement and lighting. Drop command words such as "generate a video of". Keep the subject exactly as requested. Output only the prompt, with no quotes or explanation.';
+    const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim().replace(/^["'“”]+|["'“”]+$/g, '');
+    const attempts = [];
+    for (const key of GEMINI_API_KEYS) attempts.push(['Gemini', async () => {
         const res = await fetchWithTimeout(`${GEMINI_API_BASE}/v1beta/models/${HF_TRANSLATE_MODEL}:generateContent`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
             body: JSON.stringify({
-                systemInstruction: { parts: [{ text: kind === 'music' ? 'Rewrite the user request as ONE English text-to-music prompt (at most 40 words): genre, mood, tempo, main instruments, and whether it is instrumental or has vocals. Drop command words such as "generate a song". Keep the style exactly as requested. Output only the prompt, with no quotes or explanation.' : 'Rewrite the user request as ONE English text-to-video prompt (at most 60 words): the main subject, what it does, the setting, camera movement and lighting. Drop command words such as "generate a video of". Keep the subject exactly as requested. Output only the prompt, with no quotes or explanation.' }] },
+                systemInstruction: { parts: [{ text: system }] },
                 contents: [{ role: 'user', parts: [{ text }] }],
                 generationConfig: { temperature: 0.4, maxOutputTokens: 600 }
             })
-        }, 20_000);
+        }, 15_000);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const j = await res.json();
-        const en = ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [])
-            .map(x => x.text || '').join(' ').replace(/\s+/g, ' ').trim().replace(/^["'“”]+|["'“”]+$/g, '');
-        if (!en || en.length < 3) throw new Error('empty result');
-        console.log(`🌐 HF prompt translated: "${text.slice(0, 60)}" -> "${en.slice(0, 90)}"`);
-        return en.slice(0, 600);
-    } catch (e) {
-        console.warn('[hf] prompt translation failed, using the original text:', e.message);
-        return text;
+        return (j.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join(' ');
+    }]);
+    // Fallback when every Gemini key fails: Groq.
+    for (const key of GROQ_API_KEYS) attempts.push(['Groq', async () => {
+        const res = await fetchWithTimeout('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
+            body: JSON.stringify({
+                model: 'openai/gpt-oss-20b',
+                messages: [{ role: 'system', content: system }, { role: 'user', content: text }],
+                temperature: 0.4, max_completion_tokens: 1500, reasoning_effort: 'low'
+            })
+        }, 15_000);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        return j.choices?.[0]?.message?.content;
+    }]);
+    for (const [name, run] of attempts) {
+        try {
+            const en = clean(await run());
+            if (en.length < 3) throw new Error('empty result');
+            console.log(`🌐 prompt translated by ${name}: "${text.slice(0, 60)}" -> "${en.slice(0, 90)}"`);
+            return en.slice(0, 600);
+        } catch (e) {
+            console.warn(`[hf] prompt translation failed (${name}):`, e.message);
+        }
     }
+    console.warn('[hf] no translator worked, using the original text');
+    return text;
 }
 
 // Calls one Space and returns the finished video as a Buffer (nothing is saved or sent yet).
