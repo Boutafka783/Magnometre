@@ -308,91 +308,60 @@ async function getPaymentEnabled() {
 // ----------------------------------------------------------------------------
 const GRADIOMETER_PACKAGES = (process.env.GRADIOMETER_PACKAGE_NAMES || 'io.mycompany.gradiometer')
     .split(',').map(x => x.trim()).filter(Boolean);
-let gradPaymentEnabledCache = false;
-let gradPaymentCacheExpiresAt = 0;
-let gradPaymentRefreshPromise = null;
-
-async function getGradiometerPaymentEnabled() {
-    const now = Date.now();
-    if (now < gradPaymentCacheExpiresAt) return gradPaymentEnabledCache;
-    if (!gradApp || !gradDb) return gradPaymentEnabledCache;
-    if (!gradPaymentRefreshPromise) {
-        gradPaymentRefreshPromise = (async () => {
-            try {
-                let v;
-                try {
-                    const tpl = await admin.remoteConfig(gradApp).getTemplate();
-                    const param = tpl.parameters && tpl.parameters.is_payment_enabled;
-                    const dv = param && param.defaultValue;
-                    if (dv && typeof dv.value === 'string') v = (dv.value.trim().toLowerCase() === 'true');
-                } catch (rcErr) {
-                    console.warn('[config] Gradiometer Remote Config read failed, trying Firestore:', rcErr.message);
-                }
-                if (v === undefined) {
-                    const snap = await gradDb.collection('config').doc('app').get();
-                    v = snap.exists ? (snap.get('is_payment_enabled') === true) : false;
-                }
-                gradPaymentEnabledCache = (v === true);
-                gradPaymentCacheExpiresAt = Date.now() + PAYMENT_CONFIG_TTL_MS;
-            } catch (e) {
-                console.warn('[config] could not read Gradiometer payment switch, keeping last value:', e.message);
-                gradPaymentCacheExpiresAt = Date.now() + PAYMENT_CONFIG_RETRY_MS;
-            } finally {
-                gradPaymentRefreshPromise = null;
-            }
-            return gradPaymentEnabledCache;
-        })();
-    }
-    return gradPaymentRefreshPromise;
-}
-
 async function getPaymentEnabledForPackage(pkg) {
-    if (pkg && gradApp && gradDb && GRADIOMETER_PACKAGES.includes(pkg)) return getGradiometerPaymentEnabled();
-    if (pkg && GRADIOMETER_PACKAGES.includes(pkg)) return true;
-    return getSalesOpen();
+    return GRADIOMETER_PACKAGES.includes(pkg) ? getGradSalesOpen() : getSalesOpen();
 }
 
-// ZEVORIX_SALES_SWITCH_V1 — Zevorix app + website. Remote Config parameter is_payment_enabled of the MAIN
-// Firebase project (fallback: Firestore config/app), cached 60 s. false = no paywall and no new purchases.
-// Missing or unreadable = open. It never changes which models are free: paid ones still need points.
+// True only when this app's own switch says "closed"; other apps are never affected.
+async function salesClosedFor(pkg) {
+    if (GRADIOMETER_PACKAGES.includes(pkg)) return !(await getGradSalesOpen());
+    return ZEVORIX_PACKAGES.includes(pkg) && !(await getSalesOpen());
+}
+
+// SALES_SWITCH_V2 — Remote Config parameter is_payment_enabled (fallback: Firestore config/app), cached 60 s.
+// Zevorix app + website: the MAIN Firebase project. Gradiometre app + website: the GRADIOMETER project.
+// false = no new purchases; Gradiometre Bluetooth also becomes unlimited. Missing or unreadable = open.
+// It never changes which models are free: paid ones still need points.
 const ZEVORIX_PACKAGES = (process.env.ZEVORIX_PACKAGE_NAMES || 'com.zevorix.assistant')
     .split(',').map(x => x.trim()).filter(Boolean);
-let salesOpenCache = true;
-let salesCacheExpiresAt = 0;
-let salesRefreshPromise = null;
 
-async function getSalesOpen() {
-    if (Date.now() < salesCacheExpiresAt || !firebaseReady) return salesOpenCache;
-    if (!salesRefreshPromise) {
-        salesRefreshPromise = (async () => {
-            try {
-                let v;
+function salesSwitch(label, ready, remoteConfig, database) {
+    let open = true, expiresAt = 0, pending = null;
+    return async function () {
+        if (Date.now() < expiresAt || !ready()) return open;
+        if (!pending) {
+            pending = (async () => {
                 try {
-                    const tpl = await admin.remoteConfig().getTemplate();
-                    const param = tpl.parameters && tpl.parameters.is_payment_enabled;
-                    const dv = param && param.defaultValue;
-                    if (dv && typeof dv.value === 'string') v = dv.value.trim().toLowerCase() !== 'false';
-                } catch (rcErr) {
-                    console.warn('[sales] Remote Config read failed, trying Firestore:', rcErr.message);
+                    let v;
+                    try {
+                        const tpl = await remoteConfig().getTemplate();
+                        const param = tpl.parameters && tpl.parameters.is_payment_enabled;
+                        const dv = param && param.defaultValue;
+                        if (dv && typeof dv.value === 'string') v = dv.value.trim().toLowerCase() !== 'false';
+                    } catch (rcErr) {
+                        console.warn(`[sales] ${label}: Remote Config read failed, trying Firestore:`, rcErr.message);
+                    }
+                    if (v === undefined) {
+                        const snap = await database().collection('config').doc('app').get();
+                        v = !(snap.exists && snap.get('is_payment_enabled') === false);
+                    }
+                    open = v;
+                    expiresAt = Date.now() + PAYMENT_CONFIG_TTL_MS;
+                    console.log(`[sales] ${label}: payment is ${v ? 'OPEN' : 'CLOSED'}`);
+                } catch (e) {
+                    console.warn(`[sales] ${label}: could not read the switch, keeping last value:`, e.message);
+                    expiresAt = Date.now() + PAYMENT_CONFIG_RETRY_MS;
+                } finally {
+                    pending = null;
                 }
-                if (v === undefined) {
-                    const snap = await db.collection('config').doc('app').get();
-                    v = !(snap.exists && snap.get('is_payment_enabled') === false);
-                }
-                salesOpenCache = v;
-                salesCacheExpiresAt = Date.now() + PAYMENT_CONFIG_TTL_MS;
-                console.log(`[sales] payment is ${v ? 'OPEN' : 'CLOSED'}`);
-            } catch (e) {
-                console.warn('[sales] could not read the switch, keeping last value:', e.message);
-                salesCacheExpiresAt = Date.now() + PAYMENT_CONFIG_RETRY_MS;
-            } finally {
-                salesRefreshPromise = null;
-            }
-            return salesOpenCache;
-        })();
-    }
-    return salesRefreshPromise;
+                return open;
+            })();
+        }
+        return pending;
+    };
 }
+const getSalesOpen = salesSwitch('Zevorix', () => firebaseReady, () => admin.remoteConfig(), () => db);
+const getGradSalesOpen = salesSwitch('Gradiometre', () => !!(gradApp && gradDb), () => admin.remoteConfig(gradApp), () => gradDb);
 
 // Free mode is on exactly when payment is disabled. The value is refreshed by the middleware below
 // before any of the routes in FREE_MODE_ROUTES run, so this synchronous check is always current (<= 60 s old).
@@ -6896,7 +6865,7 @@ app.get('/api/maps/status', async (req, res) => {
         const paid = await isMapsPaid();
         const d = await (await mapsSubRef(deviceId)).get();
         const expiresAt = d.exists ? Number(d.data().expiresAt) || 0 : 0;
-        return res.json({ paid, active: expiresAt > Date.now(), expiresAt, priceUsd: NOWPAYMENTS_PACKS[MAPS_PACK_ID].usd });
+        return res.json({ paid, active: expiresAt > Date.now(), expiresAt, priceUsd: NOWPAYMENTS_PACKS[MAPS_PACK_ID].usd, salesOpen: await getGradSalesOpen() });
     } catch (e) {
         console.warn('[maps] status failed:', e.message);
         return res.status(500).json({ error: 'Failed' });
@@ -7006,6 +6975,11 @@ app.post('/api/trial/usage', async (req, res) => {
     if (isOwnerDevice(deviceId)) return res.json({ remainingMs: BT_TRIAL_MS, expiresAt: 0 });
     if (!db) return res.status(503).json({ error: 'DB not ready' });
     try {
+        // Payment closed: Bluetooth is unlimited and nothing is counted.
+        if (!(await getGradSalesOpen())) {
+            const s = await (await mapsSubRef(deviceId)).get();
+            return res.json({ remainingMs: BT_TRIAL_MS, expiresAt: s.exists ? Number(s.data().expiresAt) || 0 : 0, open: true });
+        }
         const day = new Date().toISOString().slice(0, 10);
         const ref = db.collection('bt_trials').doc(deviceId);
         const used = await db.runTransaction(async (tx) => {
@@ -7190,7 +7164,7 @@ app.post('/api/nowpayments/create-invoice', async (req, res) => {
         return res.status(400).json({ error: 'Invalid request' });
     }
     if (!NOWPAYMENTS_PACKAGES.includes(packageName.trim())) return res.status(400).json({ error: 'App does not use crypto payments' });
-    if (ZEVORIX_PACKAGES.includes(packageName.trim()) && !(await getSalesOpen())) return res.status(503).json({ error: 'PAYMENT_CLOSED' });
+    if (await salesClosedFor(packageName.trim())) return res.status(503).json({ error: 'PAYMENT_CLOSED' });
     const pack = Object.prototype.hasOwnProperty.call(NOWPAYMENTS_PACKS, packId) ? NOWPAYMENTS_PACKS[packId] : null;
     if (!pack) return res.status(400).json({ error: 'Unknown pack' });
     // A pack with a "packages" list can only be bought from those apps (pack_* for one app, unlock_* for another).
@@ -7561,7 +7535,7 @@ app.get('/api/nowpayments/packs', async (req, res) => {
     const pkg = typeof req.query.package === 'string' ? req.query.package.trim().slice(0, 150) : '';
     res.set('Cache-Control', 'no-store');
     if (!pkg || !NOWPAYMENTS_PACKAGES.includes(pkg)) return res.json({ packs: [] });
-    if (ZEVORIX_PACKAGES.includes(pkg) && !(await getSalesOpen())) return res.json({ packs: [] });
+    if (await salesClosedFor(pkg)) return res.json({ packs: [] });
     const packs = Object.entries(NOWPAYMENTS_PACKS)
         .filter(([, v]) => !v.packages || v.packages.includes(pkg))
         .map(([id, v]) => ({ id, usd: v.usd, credits: v.credits }))
