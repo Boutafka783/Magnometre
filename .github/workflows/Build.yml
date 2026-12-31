@@ -200,6 +200,9 @@ jobs:
       - name: Apply Fullscreen patch
         run: python3 gradiometer_fullscreen_patch.py .
 
+      - name: Apply Sales switch patch
+        run: python3 gradiometer_sales_patch.py .
+
       - name: Decode Keystore
         shell: bash
         run: echo "$KEYSTORE_BASE64" | base64 -d > app/release.jks
