@@ -1,4 +1,4 @@
-# حد الاستعمال المجاني للبلوتوث: ساعة يومياً لحين تفعيل الترخيص (اشتراك Pro)
+# حد الاستعمال المجاني للبلوتوث: ساعتان يومياً لحين تفعيل الترخيص (اشتراك Pro)
 import os, sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
@@ -82,7 +82,7 @@ sub(VM, "        startUiTicker()\n    }\n",
         }
     }
 
-    // يحسب مدة الاتصال فقط، ويقطعه عند انتهاء الساعة
+    // يحسب مدة الاتصال فقط، ويقطعه عند انتهاء الساعتين
     private fun startMeter() = viewModelScope.launch {
         var last = SystemClock.elapsedRealtime()
         fun count() {
@@ -108,7 +108,7 @@ sub(VM, "        startUiTicker()\n    }\n",
 
     private fun limitReached() {
         android.widget.Toast.makeText(getApplication<Application>(),
-            "انتهت الساعة المجانية لليوم. فعّل الترخيص للاستعمال بلا حدود.\\nDaily free hour used. Activate your license.",
+            "انتهت الساعتان المجانيتان لليوم. فعّل الترخيص للاستعمال بلا حدود.\\nDaily 2 free hours used. Activate your license.",
             android.widget.Toast.LENGTH_LONG).show()
         io.mycompany.gradiometer.pro.ProNav.request = true
     }
@@ -123,7 +123,7 @@ sub(VM, """        io.mycompany.gradiometer.AnalyticsTracker.log("connect_attemp
                     trial.licensed || (online && trial.remainingMs() > 0L) -> { trialChecked = true; connect() }
                     online -> limitReached()
                     else -> android.widget.Toast.makeText(getApplication<Application>(),
-                        "يلزم الإنترنت لبدء الساعة المجانية\\nInternet is needed to start the free hour",
+                        "يلزم الإنترنت لبدء الساعتين المجانيتين\\nInternet is needed to start the 2 free hours",
                         android.widget.Toast.LENGTH_LONG).show()
                 }
             }
@@ -134,7 +134,7 @@ sub(VM, """        io.mycompany.gradiometer.AnalyticsTracker.log("connect_attemp
 
 sub(os.path.join(P, "pro/ProScreen.kt"), 't("اشتراك Pro السنوي", "Yearly Pro pass")',
     't("اشتراك Pro السنوي (يشمل بلوتوث بلا حدود)", "Yearly Pro pass (unlimited Bluetooth)")')
-print(">> Trial limit applied: 1 hour of Bluetooth per day until licensed.")
+print(">> Trial limit applied: 2 hours of Bluetooth per day until licensed.")
 
 # زر الاشتراك يظهر لكل غير مشترك، حتى لو كانت الخرائط مجانية (maps_paid=false)
 sub(os.path.join(P, "pro/ProScreen.kt"),
