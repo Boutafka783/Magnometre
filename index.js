@@ -400,7 +400,8 @@ const orLicense = new AsyncLocalStorage();
 
 // OWNER_DEVICES_V1: these devices have no free-tier limits anywhere (paid features still need points).
 // Read from OWNER_DEVICES, FREE_VIDEO_UNLIMITED_DEVICES and AGENT_UNLIMITED_DEVICES (comma separated).
-const cleanDeviceId = (x) => String(x || '').replace(/["'\s]/g, '').toLowerCase();
+// A browser sends the same id with a "zvweb_" prefix: it is removed from both the request and the env lists.
+const cleanDeviceId = (x) => String(x || '').replace(/["'\s]/g, '').toLowerCase().replace(/^zvweb_/, '');
 const OWNER_DEVICE_IDS = new Set(['OWNER_DEVICES', 'FREE_VIDEO_UNLIMITED_DEVICES', 'AGENT_UNLIMITED_DEVICES']
     .flatMap(name => (process.env[name] || '').split(',')).map(cleanDeviceId).filter(Boolean));
 const isOwnerDevice = (id) => OWNER_DEVICE_IDS.has(cleanDeviceId(id));
@@ -5224,7 +5225,7 @@ registerRepoAgent(app, OR_PAID
     : { apiKey: CLAUDE_API_KEY });
 
 // ── وكيل التطوير (للمالك فقط؛ مطفأ إلا إذا DEV_AGENT_ENABLED=1) ──
-try { require('./dev_server').registerDevAgent(app, { getDb: () => (firebaseReady ? db : null) }); }
+try { require('./dev_server').registerDevAgent(app, { getDb: () => (firebaseReady ? db : null), verifyUser: (t) => admin.auth().verifyIdToken(t, true) }); }
 catch (e) { console.warn('[dev-agent] not loaded:', e.message); }
 
 // ── قناة الاستخبارات ──
