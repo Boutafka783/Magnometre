@@ -1,0 +1,8 @@
+# احتياط: يعمل حتى لو دالة dl.mjs لم تُنشر. عند إصدار APK جديد غيّر الرابط هنا وفي netlify/functions/dl.mjs
+/app-release.apk    https://github.com/Boutafka783/Magnometre/releases/latest/download/app-release.apk    302
+/app-release_1.apk  https://github.com/Boutafka783/VoiceAssistantfinal/releases/latest/download/app-release.apk  302
+
+/.app-sync/* /404.html 404!
+/scripts/* /404.html 404!
+
+/SYNC-README.md /404.html 404!

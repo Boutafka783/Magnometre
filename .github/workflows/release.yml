@@ -1,0 +1,30 @@
+name: Publish APK release
+
+on:
+  workflow_run:
+    workflows: ["Build VoiceAssistant APK", "Build Release APK + AAB"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the APK of this build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          NUM: ${{ github.event.workflow_run.run_number }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" -p '*APK' -D out
+          apk=$(find out -name app-release.apk | head -n 1)
+          [ -n "$apk" ] || { echo "::error::app-release.apk not found"; exit 1; }
+          gh release create "build-$NUM" "$apk" --target "$SHA" --title "Build $NUM" --notes "Commit $SHA" --latest
