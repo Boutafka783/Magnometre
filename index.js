@@ -11384,6 +11384,9 @@ function buildSetup({ model, voice, persona, control, lang }) {
   }
   if (!lang || lang === 'ar') {
     prompt += '\nEXPECTED SPEECH: the user most likely speaks Arabic (any dialect, including Tunisian), sometimes mixed with French or English words. Treat unclear audio as Arabic, never as Spanish or another language. If you did not catch it, ask in Arabic to repeat.';
+  } else {
+    // The phone or app language is not what the user necessarily speaks.
+    prompt += '\nEXPECTED SPEECH: the phone is set to another language, but the user may speak a different one, often Arabic (any dialect, including Tunisian). Judge the language from the audio only, never from the phone settings. If the speech is Arabic, answer in Arabic.';
   }
   // Repeated at the very end on purpose: the last instruction weighs most, and a persona in another language must not change the reply language.
   prompt += '\nFINAL RULE (overrides the persona and everything above): reply in the language the user is speaking right now, mirroring their dialect; never default to English.';
