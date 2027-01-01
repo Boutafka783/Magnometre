@@ -5223,6 +5223,10 @@ registerRepoAgent(app, OR_PAID
     ? { apiKey: OR_PAID, apiUrl: 'https://openrouter.ai/api/v1/messages', resolveModel: (m) => orModelId('claude', m) }
     : { apiKey: CLAUDE_API_KEY });
 
+// ── وكيل التطوير (للمالك فقط؛ مطفأ إلا إذا DEV_AGENT_ENABLED=1) ──
+try { require('./dev_server').registerDevAgent(app, { getDb: () => (firebaseReady ? db : null) }); }
+catch (e) { console.warn('[dev-agent] not loaded:', e.message); }
+
 // ── قناة الاستخبارات ──
 require('./intel').register(app, {
     getDb: () => (firebaseReady ? db : null), isSafeUrl: isSafeRemoteUrl, getGeminiKey: () => getNextGeminiKey(),
